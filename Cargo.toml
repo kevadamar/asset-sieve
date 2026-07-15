@@ -1,0 +1,37 @@
+[package]
+name = "asset-sieve"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Safe, fast image asset usage scanner and cleanup CLI"
+license = "MIT"
+readme = "README.md"
+keywords = ["assets", "images", "unused", "cli", "cleanup"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+aho-corasick = "1.1"
+anyhow = "1.0"
+blake3 = "1.5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.5", features = ["derive"] }
+globset = "0.4"
+humansize = "2.1"
+ignore = "0.4"
+indicatif = "0.17"
+infer = "0.16"
+rayon = "1.10"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+walkdir = "2.5"
+
+[dev-dependencies]
+assert_cmd = "2.0"
+predicates = "3.1"
+tempfile = "3.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

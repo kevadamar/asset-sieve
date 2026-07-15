@@ -1,0 +1,107 @@
+name: Build release binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: asset-sieve
+            archive: asset-sieve-x86_64-unknown-linux-gnu.tar.gz
+            kind: tar
+          - name: Windows x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: asset-sieve.exe
+            archive: asset-sieve-x86_64-pc-windows-msvc.zip
+            kind: zip
+          - name: macOS Intel
+            runner: macos-13
+            target: x86_64-apple-darwin
+            binary: asset-sieve
+            archive: asset-sieve-x86_64-apple-darwin.tar.gz
+            kind: tar
+          - name: macOS Apple Silicon
+            runner: macos-14
+            target: aarch64-apple-darwin
+            binary: asset-sieve
+            archive: asset-sieve-aarch64-apple-darwin.tar.gz
+            kind: tar
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Package Unix archive
+        if: matrix.kind == 'tar'
+        shell: bash
+        run: |
+          package_dir="dist/asset-sieve-${{ matrix.target }}"
+          mkdir -p "$package_dir"
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$package_dir/"
+          cp README.md LICENSE "$package_dir/"
+          tar -C dist -czf "dist/${{ matrix.archive }}" "asset-sieve-${{ matrix.target }}"
+          shasum -a 256 "dist/${{ matrix.archive }}" > "dist/${{ matrix.archive }}.sha256"
+
+      - name: Package Windows archive
+        if: matrix.kind == 'zip'
+        shell: pwsh
+        run: |
+          $packageDir = "dist/asset-sieve-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" $packageDir
+          Copy-Item README.md, LICENSE $packageDir
+          Compress-Archive -Path $packageDir -DestinationPath "dist/${{ matrix.archive }}"
+          $hash = (Get-FileHash "dist/${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.archive }}" | Out-File -Encoding ascii "dist/${{ matrix.archive }}.sha256"
+
+      - name: Upload binary archive and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-sieve-${{ matrix.target }}
+          path: |
+            dist/${{ matrix.archive }}
+            dist/${{ matrix.archive }}.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" release/* --generate-notes
