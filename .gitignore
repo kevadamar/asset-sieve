@@ -2,3 +2,4 @@
 /dist/
 .asset-sieve.json
 *.asset-sieve.tmp
+.DS_Store
