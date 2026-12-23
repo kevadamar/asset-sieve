@@ -67,7 +67,7 @@ Semua match yang tumpang tindih dibaca, sehingga `x.png.webp` tetap ditemukan wa
 
 Basename tunggal tidak pernah dianggap exact karena nama yang sama lazim muncul di banyak package. Kemunculannya dicatat sebagai `filename_only` pada semua aset bernama sama, sehingga statusnya minimal `possibly-used`. Petunjuk ini diabaikan hanya bila path dengan direktori yang berakhir di posisi yang sama sudah cocok secara exact.
 
-Dynamic detector mencatat prefix dan suffix literal di sekitar interpolation, wildcard glob, `require.context`, dan `//go:embed`. Alias bundler (`@/`, `~/`) tidak di-resolve; setiap ekor prefix yang masih memuat direktori dicoba, ditambah path relatif terhadap file source. Aset yang cocok diberi reference `dynamic_pattern`.
+Dynamic detector mencatat prefix dan suffix literal di sekitar interpolation, wildcard glob, `require.context`, dan `//go:embed`. Alias bundler (`@/`, `~/`) tidak di-resolve; setiap ekor prefix yang masih memuat direktori dicoba, ditambah path relatif terhadap file source. Filter regex `require.context` dan sisa pola glob ikut diperiksa, sehingga pola untuk `.spec.ts` tidak menahan gambar; filter yang tidak dapat dibaca menahan semua aset di direktorinya. Aset yang cocok diberi reference `dynamic_pattern`.
 
 Ekspresi dengan alternatif finite dievaluasi hingga batas 64 hasil, panjang 4 KiB, dan depth 8. Hasil lengkap dicatat sebagai `static_expansion` dan dianggap `used`. Nilai runtime yang tidak diketahui mempertahankan prefix/suffix literal; hanya alias path dengan `starts_with(prefix)` dan `ends_with(suffix)` yang menjadi `possibly-used`. Pola tanpa directory anchor ditolak agar satu variabel bebas tidak menahan seluruh repository; suffix boleh kosong karena nama file sering dibawa utuh oleh variabel.
 

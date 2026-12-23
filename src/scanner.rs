@@ -379,6 +379,7 @@ struct AssetMatcher {
     aliases: Vec<Vec<String>>,
     interpolation: Regex,
     glob_call: Regex,
+    context_call: Regex,
     quoted: Regex,
     embed: Regex,
 }
@@ -407,8 +408,9 @@ impl AssetMatcher {
             interpolation: Regex::new(
                 r#"([^\s'"`(){}<>,;=$%#]*/[^\s'"`(){}<>,;=$%#]*)(?:\{\{[^{}\n]*\}\}|[$\#]?\{[^{}\n]*\}|\{!![^\n]*?!!\}|\$\w+|%[sdvq]|<\?.*?\?>)([^\s'"`(){}<>,;$%?\#]*)"#,
             )?,
-            glob_call: Regex::new(
-                r"(?:import\.meta\.glob\w*|require\.context)\s*(?:<[^()]*>)?\s*\(([^)]*)",
+            glob_call: Regex::new(r"import\.meta\.glob\w*\s*(?:<[^()]*>)?\s*\(([^)]*)")?,
+            context_call: Regex::new(
+                r#"require\.context\s*\(\s*['"`]([^'"`]+)['"`](?:\s*,\s*[!\w]+\s*,\s*/((?:\[(?:[^\]\\\n]|\\.)*\]|[^/\\\n]|\\.)+)/(\w*))?"#,
             )?,
             quoted: Regex::new(r#"['"`]([^'"`]+)['"`]"#)?,
             embed: Regex::new(r"(?m)^\s*//go:embed\s+([^\r\n]+)$")?,
@@ -419,20 +421,22 @@ impl AssetMatcher {
         self.targets.get(name).map_or(&[], |t| &t.filename)
     }
 
+    /// Assets with a path that starts with one of the prefixes and whose
+    /// remaining part is accepted by `keep`.
     fn matching_prefix<'a>(
         &'a self,
         prefixes: &'a [String],
-        suffix: &'a str,
+        keep: impl Fn(&str) -> bool + 'a,
     ) -> impl Iterator<Item = usize> + 'a {
         self.aliases
             .iter()
             .enumerate()
             .filter(move |(_, aliases)| {
                 aliases.iter().any(|alias| {
-                    alias.ends_with(suffix)
-                        && prefixes.iter().any(|prefix| {
-                            alias.len() >= prefix.len() + suffix.len() && alias.starts_with(prefix)
-                        })
+                    prefixes
+                        .iter()
+                        .filter_map(|prefix| alias.strip_prefix(prefix.as_str()))
+                        .any(&keep)
                 })
             })
             .map(|(index, _)| index)
@@ -566,7 +570,7 @@ fn scan_source(
         for anchored in &evaluated.patterns {
             let prefixes = prefix_variants(&anchored.prefix, &source_dir);
             refs.push(
-                matcher.matching_prefix(&prefixes, &anchored.suffix),
+                matcher.matching_prefix(&prefixes, |rest| rest.ends_with(&anchored.suffix)),
                 evaluated.offset,
                 ReferenceKind::DynamicPattern,
                 text,
@@ -581,7 +585,7 @@ fn scan_source(
         let suffix = if continues { "" } else { &capture[2] };
         let prefixes = prefix_variants(&capture[1], &source_dir);
         refs.push(
-            matcher.matching_prefix(&prefixes, suffix),
+            matcher.matching_prefix(&prefixes, |rest| rest.ends_with(suffix)),
             whole.start(),
             ReferenceKind::DynamicPattern,
             whole.as_str(),
@@ -594,12 +598,13 @@ fn scan_source(
         let arguments = call.get(1).unwrap();
         for literal in matcher.quoted.captures_iter(arguments.as_str()) {
             let path = &literal[1];
-            if path != "." && !path.contains('/') {
+            if !path.contains('/') {
                 continue;
             }
-            let prefixes = prefix_variants(&glob_prefix(path), &source_dir);
+            let (prefix, keep) = split_glob(path);
+            let prefixes = prefix_variants(&prefix, &source_dir);
             refs.push(
-                matcher.matching_prefix(&prefixes, ""),
+                matcher.matching_prefix(&prefixes, keep),
                 arguments.start() + literal.get(1).unwrap().start(),
                 ReferenceKind::DynamicPattern,
                 path,
@@ -607,12 +612,34 @@ fn scan_source(
             );
         }
     }
+    // Read from the original text: `content` has the regex backslashes replaced.
+    for call in matcher.context_call.captures_iter(&original_content) {
+        let directory = call.get(1).unwrap();
+        let filter = call.get(2).and_then(|pattern| {
+            let flags = if call[3].contains('i') { "(?i)" } else { "" };
+            Regex::new(&format!("{flags}{}", pattern.as_str())).ok()
+        });
+        let prefix = format!("{}/", directory.as_str().trim_end_matches('/'));
+        let prefixes = prefix_variants(&prefix, &source_dir);
+        refs.push(
+            matcher.matching_prefix(&prefixes, |rest| {
+                filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.is_match(&format!("./{rest}")))
+            }),
+            directory.start(),
+            ReferenceKind::DynamicPattern,
+            call.get(0).unwrap().as_str(),
+            glob_advice,
+        );
+    }
     for capture in matcher.embed.captures_iter(&content) {
         for token in capture[1].split_whitespace() {
             let path = token.trim_matches(['"', '`']).trim_start_matches("all:");
-            let prefixes = prefix_variants(&format!("./{}", glob_prefix(path)), &source_dir);
+            let (prefix, keep) = split_glob(path);
+            let prefixes = prefix_variants(&format!("./{prefix}"), &source_dir);
             refs.push(
-                matcher.matching_prefix(&prefixes, ""),
+                matcher.matching_prefix(&prefixes, keep),
                 capture.get(1).unwrap().start(),
                 ReferenceKind::DynamicPattern,
                 path,
@@ -728,12 +755,21 @@ fn prefix_variants(raw: &str, source_dir: &str) -> Vec<String> {
     variants
 }
 
-/// The literal part before the first wildcard; a path without one is a directory.
-fn glob_prefix(pattern: &str) -> String {
-    match pattern.find(['*', '?', '[', '{']) {
-        Some(index) => pattern[..index].to_owned(),
-        None => format!("{}/", pattern.trim_end_matches('/')),
-    }
+/// Splits a glob into the literal part before its first wildcard and a check for
+/// the rest. A path without a wildcard is a directory. A glob that cannot be
+/// parsed accepts everything, so an asset is never lost to unknown syntax.
+fn split_glob(pattern: &str) -> (String, impl Fn(&str) -> bool) {
+    let (prefix, matcher) = match pattern.find(['*', '?', '[', '{']) {
+        Some(index) => (
+            pattern[..index].to_owned(),
+            Glob::new(&pattern[index..])
+                .ok()
+                .map(|glob| glob.compile_matcher()),
+        ),
+        None => (format!("{}/", pattern.trim_end_matches('/')), None),
+    };
+    let keep = move |rest: &str| matcher.as_ref().is_none_or(|glob| glob.is_match(rest));
+    (prefix, keep)
 }
 
 /// Returns the decoded text and the decoded position of every escape, or `None`
