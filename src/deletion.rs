@@ -36,8 +36,8 @@ pub fn run(args: &DeleteArgs) -> Result<()> {
         .iter()
         .filter(|asset| {
             asset.status == AssetStatus::Unused
-                && args.min_size.map_or(true, |min| asset.size_bytes >= min)
-                && args.max_size.map_or(true, |max| asset.size_bytes <= max)
+                && args.min_size.is_none_or(|min| asset.size_bytes >= min)
+                && args.max_size.is_none_or(|max| asset.size_bytes <= max)
                 && (extensions.is_empty()
                     || extensions.contains(&asset.extension.to_ascii_lowercase()))
         })

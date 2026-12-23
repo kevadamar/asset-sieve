@@ -20,117 +20,61 @@ Scanner mendukung source Go, PHP, Angular, React, Svelte, HTML, TypeScript, dan 
 
 ## Instalasi
 
-Rust 1.75 atau lebih baru diperlukan.
+### Binary siap pakai
+
+Unduh arsip dari halaman [Releases](https://github.com/kevadamar/asset-sieve/releases). Rust tidak diperlukan. Perintah berikut berfungsi setelah release pertama diterbitkan.
+
+| Platform | Arsip |
+|---|---|
+| Linux x86_64 | `asset-sieve-x86_64-unknown-linux-musl.tar.gz` |
+| Windows x86_64 | `asset-sieve-x86_64-pc-windows-msvc.zip` |
+| macOS Intel | `asset-sieve-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `asset-sieve-aarch64-apple-darwin.tar.gz` |
+
+**macOS dan Linux.** Sesuaikan `target` dengan tabel di atas:
 
 ```bash
-cargo install --path .
-asset-sieve --help
+target=aarch64-apple-darwin
+base=https://github.com/kevadamar/asset-sieve/releases/latest/download
+curl -fLO "$base/asset-sieve-$target.tar.gz"
+curl -fLO "$base/asset-sieve-$target.tar.gz.sha256"
+shasum -a 256 -c "asset-sieve-$target.tar.gz.sha256"
+tar -xzf "asset-sieve-$target.tar.gz"
+mkdir -p ~/.local/bin
+install -m 755 "asset-sieve-$target/asset-sieve" ~/.local/bin/
 ```
 
-Build binary release yang kecil:
+Pastikan `~/.local/bin` ada di `PATH`. Di Linux tanpa `shasum`, pakai `sha256sum -c`. Lanjutkan hanya bila checksum menampilkan `OK`.
 
-```bash
-cargo build --release
-./target/release/asset-sieve --help
+**Windows (PowerShell):**
+
+```powershell
+$name = "asset-sieve-x86_64-pc-windows-msvc"
+$base = "https://github.com/kevadamar/asset-sieve/releases/latest/download"
+Invoke-WebRequest "$base/$name.zip" -OutFile "$name.zip"
+Invoke-WebRequest "$base/$name.zip.sha256" -OutFile "$name.zip.sha256"
+$expected = (Get-Content "$name.zip.sha256").Split(" ")[0]
+if ((Get-FileHash "$name.zip").Hash -ne $expected) { throw "Checksum tidak cocok" }
+Expand-Archive "$name.zip" -DestinationPath "$env:LOCALAPPDATA\asset-sieve"
 ```
 
-## Build Windows, macOS, dan Linux
+Tambahkan `%LOCALAPPDATA%\asset-sieve\asset-sieve-x86_64-pc-windows-msvc` ke `PATH` lewat **Edit environment variables for your account**, lalu buka terminal baru.
 
-Workflow [Build release binaries](.github/workflows/release.yml) membangun binary secara native pada runner masing-masing platform. Target yang dihasilkan:
+Binary belum ditandatangani, sehingga macOS atau Windows dapat menampilkan peringatan bila arsip diunduh lewat browser. Cocokkan checksum sebelum mengizinkannya.
 
-| Platform | Target Rust | Nama artifact |
-|---|---|---|
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | `.tar.gz` + SHA-256 |
-| Windows x86_64 | `x86_64-pc-windows-msvc` | `.zip` + SHA-256 |
-| macOS Intel | `x86_64-apple-darwin` | `.tar.gz` + SHA-256 |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `.tar.gz` + SHA-256 |
+Untuk update, ulangi langkah yang sama; di Windows tambahkan `-Force` pada `Expand-Archive`. Untuk uninstall, hapus file binary-nya. Perintah `asset-sieve uninstall` hanya untuk instalasi lewat Cargo.
 
-Jalankan workflow secara manual dari tab **Actions** untuk mendapatkan artifact build. Push tag semver yang diawali `v` untuk membuat GitHub Release beserta keempat archive dan checksum:
+### Build dari source
+
+Butuh Rust 1.85 atau lebih baru:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-Untuk build lokal pada platform yang sama, install target lalu build dengan triple yang sesuai:
-
-```bash
-rustup target add x86_64-unknown-linux-gnu
-cargo build --locked --release --target x86_64-unknown-linux-gnu
-```
-
-Binary berada di `target/<target-triple>/release/`; Windows menghasilkan `asset-sieve.exe`. macOS cross-build membutuhkan SDK/toolchain Apple yang sesuai, sehingga workflow memakai runner macOS native untuk Intel dan Apple Silicon.
-
-### Build lokal
-
-Masuk ke folder proyek lalu build binary release untuk OS yang sedang dipakai:
-
-```bash
-cd /path/to/assets-management-tools
-rustup show
 cargo build --locked --release
 ```
 
-Output native berada di lokasi berikut:
+Hasilnya ada di `target/release/asset-sieve`, atau `target\release\asset-sieve.exe` di Windows. Build untuk OS lain membutuhkan linker dan SDK target tersebut, jadi gunakan GitHub Actions. Alur build semua platform dan langkah rilis ada di [RELEASING.md](RELEASING.md).
 
-| OS | Binary |
-|---|---|
-| macOS/Linux | `target/release/asset-sieve` |
-| Windows | `target\\release\\asset-sieve.exe` |
-
-Contoh menjalankan binary hasil build pada macOS/Linux:
-
-```bash
-./target/release/asset-sieve --help
-./target/release/asset-sieve scan .
-```
-
-Sebelum build release, jalankan validasi berikut:
-
-```bash
-cargo test
-cargo clippy --all-targets --all-features -- -D warnings
-```
-
-Untuk build target spesifik, install target Rust terlebih dahulu. Artifact akan ditempatkan di `target/<target-triple>/release/`:
-
-```bash
-# Linux x86_64
-rustup target add x86_64-unknown-linux-gnu
-cargo build --locked --release --target x86_64-unknown-linux-gnu
-
-# Windows x86_64
-rustup target add x86_64-pc-windows-msvc
-cargo build --locked --release --target x86_64-pc-windows-msvc
-
-# macOS Intel
-rustup target add x86_64-apple-darwin
-cargo build --locked --release --target x86_64-apple-darwin
-
-# macOS Apple Silicon
-rustup target add aarch64-apple-darwin
-cargo build --locked --release --target aarch64-apple-darwin
-```
-
-Build native adalah opsi paling sederhana. Cross-compile ke Windows atau macOS dari OS lain membutuhkan linker/SDK target yang sesuai; gunakan workflow GitHub Actions bila environment tersebut belum tersedia.
-
-## Quick start
-
-Scan seluruh codebase dan simpan manifest:
-
-```bash
-asset-sieve scan .
-```
-
-Untuk membuat laporan Markdown yang siap dibaca reviewer:
-
-```bash
-asset-sieve scan . --markdown-report asset-review.md
-```
-
-Laporan memuat summary, status keamanan, ukuran, MIME, serta semua lokasi referensi yang terdeteksi. Manifest JSON tetap dibuat untuk workflow delete.
-
-## Instalasi global dan uninstall
+### Install dan uninstall lewat Cargo
 
 Install dari source lokal agar `asset-sieve` dapat dipanggil dari direktori mana pun:
 
@@ -173,6 +117,22 @@ Jika instalasi awal memakai `cargo install --root <PATH>`, teruskan root yang sa
 ```bash
 asset-sieve uninstall --root <PATH> --apply --yes
 ```
+
+## Quick start
+
+Scan seluruh codebase dan simpan manifest:
+
+```bash
+asset-sieve scan .
+```
+
+Untuk membuat laporan Markdown yang siap dibaca reviewer:
+
+```bash
+asset-sieve scan . --markdown-report asset-review.md
+```
+
+Laporan memuat summary, status keamanan, ukuran, MIME, serta semua lokasi referensi yang terdeteksi. Manifest JSON tetap dibuat untuk workflow delete.
 
 Hanya tampilkan aset unused:
 
@@ -227,10 +187,10 @@ asset-sieve delete \
 | Status | Makna | Dapat dihapus? |
 |---|---|---:|
 | `used` | Path aset ditemukan secara exact pada source | Tidak |
-| `possibly-used` | Prefix/glob dinamis dapat mencakup aset | Tidak |
-| `unused` | Tidak ada referensi exact maupun pola dinamis yang terdeteksi | Ya, setelah validasi ulang |
+| `possibly-used` | Path dinamis/glob dapat mencakup aset, atau hanya nama filenya yang ditemukan | Tidak |
+| `unused` | Tidak ada referensi exact, pola dinamis, maupun nama file yang terdeteksi | Ya, setelah validasi ulang |
 
-Contoh pola dinamis adalah ``asset(`/icons/${name}.png`)``, `import.meta.glob(...)`, `require.context(...)`, dan wildcard `//go:embed`. Pola tersebut sengaja konservatif: beberapa aset boleh tertahan sebagai `possibly-used`, tetapi tidak salah dihapus sebagai `unused`.
+Contoh pola dinamis adalah ``asset(`/icons/${name}.png`)``, `import.meta.glob(...)`, `require.context(...)`, dan `//go:embed`. Referensi berupa nama file saja, seperti `./logo.png`, `url(bg.png)`, atau `/logo.png`, menahan semua aset dengan nama itu sebagai `possibly-used`. Pola tersebut sengaja konservatif: beberapa aset boleh tertahan sebagai `possibly-used`, agar tidak salah dihapus sebagai `unused`.
 
 Static analysis tidak dapat membuktikan referensi runtime yang dibangun sepenuhnya dari database, environment variable, API, reflection, atau string terenkripsi. Scanner tekstual juga bersifat konservatif: path di komentar atau contoh source dapat menahan aset sebagai `used`. Selalu review dry-run dan jalankan ulang scan setelah perubahan build/config.
 
@@ -252,7 +212,7 @@ assets/img/il-binding-poslite.svg
 assets/img/il-binding-poslite-mobile.svg
 ```
 
-Ekspresi dengan variabel bebas seperti `` `assets/flags/${locale}.svg` `` tidak dapat diekspansi penuh. Scanner memakai prefix/suffix terjangkar dan memberi status `possibly-used` hanya pada SVG di direktori terkait. Evaluator dibatasi maksimal 64 alternatif, expression 4 KiB, dan depth 8 agar waktu serta memory tetap terkendali. Finite concat/ternary yang dibungkus helper menggunakan fallback literal-subsequence dengan batas alternatif yang sama.
+Ekspresi dengan variabel bebas seperti `` `assets/flags/${locale}.svg` `` tidak dapat diekspansi penuh. Scanner memakai prefix/suffix literalnya dan memberi status `possibly-used` hanya pada SVG di direktori terkait. Hal yang sama berlaku untuk `{{ name }}`, `$name`, `<?= $name ?>`, dan `%s` di dalam path. Tanpa suffix, seluruh isi direktori ditahan. Evaluator dibatasi maksimal 64 alternatif, expression 4 KiB, dan depth 8 agar waktu serta memory tetap terkendali. Finite concat/ternary yang dibungkus helper menggunakan fallback literal-subsequence dengan batas alternatif yang sama.
 
 Laporan Markdown dan listing terminal menyertakan advice code untuk pola dinamis. Best practice utama adalah menyimpan complete path dalam readonly asset map:
 
@@ -279,7 +239,9 @@ Pencocokan path literal bekerja pada seluruh source yang didukung, sehingga menc
 - HTML: URL/path literal dalam atribut dan inline style/script.
 - TypeScript/JavaScript: import, `require`, `new URL`, literal path, serta dynamic-prefix yang dikenali.
 
-Query string dan fragment tidak mengganggu pencocokan path (`icon.png?v=2`, `sprite.svg#logo`). Separator Windows dinormalisasi menjadi `/` saat source dianalisis.
+Scanner juga membaca Twig, Handlebars, EJS, Pug, ERB, Razor, Astro, YAML, TOML, XML, Python, Ruby, Java, Kotlin, C#, Dart, dan Swift. Tambahkan ekstensi lain dengan `--source-ext`; referensi di file yang tidak dibaca tidak terdeteksi.
+
+Percent-encoding dikenali (`my%20logo.png`). Query string dan fragment tidak mengganggu pencocokan path (`icon.png?v=2`, `sprite.svg#logo`). Separator Windows dinormalisasi menjadi `/` saat source dianalisis.
 
 ## Opsi scan
 
@@ -287,6 +249,7 @@ Query string dan fragment tidak mengganggu pencocokan path (`icon.png?v=2`, `spr
 asset-sieve scan [ROOT]
   --asset-dir PATH       Batasi lokasi inventory aset; repeatable
   --asset-ext EXT        Tambah ekstensi arbitrary; CSV/repeatable
+  --source-ext EXT       Tambah ekstensi file yang dicari referensinya; CSV/repeatable
   --exclude GLOB         Abaikan path relatif; repeatable, pemisah comma/pipe
   --continue-without-gitignore  Lanjut tanpa .gitignore (untuk CI/script)
   --hidden               Sertakan hidden files/directories
@@ -319,7 +282,7 @@ Nilai ukuran menerima bytes, `KB`, `MB`, `GB`, `KiB`, `MiB`, atau `GiB`. Beberap
 
 Manifest JSON adalah snapshot audit dan kontrak antara `scan` dengan `delete`. Setiap record berisi root canonical, relative path, ukuran, waktu modifikasi, MIME, status, references, dan fingerprint BLAKE3.
 
-Per-status size summary menggunakan manifest schema v3. Manifest versi sebelumnya harus dibuat ulang dengan `asset-sieve scan` sebelum menjalankan delete.
+Per-status size summary menggunakan manifest schema v4. Manifest v3 ke bawah ditolak karena dapat menandai aset yang masih dipakai sebagai `unused`; manifest tersebut harus dibuat ulang dengan `asset-sieve scan` sebelum menjalankan delete.
 
 Saat `delete --apply --yes`, setiap file dicek ulang:
 
@@ -354,7 +317,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
 
-Lihat [ARCHITECTURE.md](ARCHITECTURE.md) untuk flow internal dan [CONTRIBUTING.md](CONTRIBUTING.md) untuk aturan kontribusi.
+Lihat [ARCHITECTURE.md](ARCHITECTURE.md) untuk flow internal, [CONTRIBUTING.md](CONTRIBUTING.md) untuk aturan kontribusi, dan [RELEASING.md](RELEASING.md) untuk proses rilis.
 
 ## Lisensi
 
