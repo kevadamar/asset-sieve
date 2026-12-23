@@ -173,14 +173,14 @@ fn angular_ternary_concatenation_expands_both_asset_variants() {
     fs::create_dir_all(project.path().join("src/assets/img")).unwrap();
     fs::create_dir_all(project.path().join("src")).unwrap();
     fs::write(
-        project.path().join("src/assets/img/il-binding-poslite.svg"),
+        project.path().join("src/assets/img/welcome-card.svg"),
         "<svg/>",
     )
     .unwrap();
     fs::write(
         project
             .path()
-            .join("src/assets/img/il-binding-poslite-mobile.svg"),
+            .join("src/assets/img/welcome-card-mobile.svg"),
         "<svg/>",
     )
     .unwrap();
@@ -192,7 +192,7 @@ fn angular_ternary_concatenation_expands_both_asset_variants() {
     fs::write(
         project.path().join("src/app.component.ts"),
         r#"@Component({
-  template: `<img [ src ]="resolve('assets/img/il-binding-poslite'+ (isMobile ? '-mobile' : '') +'.svg')">`,
+  template: `<img [ src ]="resolve('assets/img/welcome-card'+ (isMobile ? '-mobile' : '') +'.svg')">`,
 })
 export class AppComponent {}"#,
     )
@@ -212,7 +212,7 @@ export class AppComponent {}"#,
         .success();
 
     let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
-    for filename in ["il-binding-poslite.svg", "il-binding-poslite-mobile.svg"] {
+    for filename in ["welcome-card.svg", "welcome-card-mobile.svg"] {
         let asset = manifest
             .assets
             .iter()

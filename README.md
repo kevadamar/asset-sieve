@@ -200,16 +200,16 @@ Scanner melakukan bounded symbolic expansion untuk concatenation, ternary finite
 
 ```html
 <img
-  [src]="'assets/img/il-binding-poslite' + (isMobile ? '-mobile' : '') + '.svg'"
-  alt="Binding position"
+  [src]="'assets/img/welcome-card' + (isMobile ? '-mobile' : '') + '.svg'"
+  alt="Welcome card"
 >
 ```
 
 Path yang terdeteksi:
 
 ```text
-assets/img/il-binding-poslite.svg
-assets/img/il-binding-poslite-mobile.svg
+assets/img/welcome-card.svg
+assets/img/welcome-card-mobile.svg
 ```
 
 Ekspresi dengan variabel bebas seperti `` `assets/flags/${locale}.svg` `` tidak dapat diekspansi penuh. Scanner memakai prefix/suffix literalnya dan memberi status `possibly-used` hanya pada SVG di direktori terkait. Hal yang sama berlaku untuk `{{ name }}`, `$name`, `<?= $name ?>`, dan `%s` di dalam path. Tanpa suffix, seluruh isi direktori ditahan. Evaluator dibatasi maksimal 64 alternatif, expression 4 KiB, dan depth 8 agar waktu serta memory tetap terkendali. Finite concat/ternary yang dibungkus helper menggunakan fallback literal-subsequence dengan batas alternatif yang sama.
@@ -217,12 +217,12 @@ Ekspresi dengan variabel bebas seperti `` `assets/flags/${locale}.svg` `` tidak 
 Laporan Markdown dan listing terminal menyertakan advice code untuk pola dinamis. Best practice utama adalah menyimpan complete path dalam readonly asset map:
 
 ```ts
-const BINDING_IMAGE = {
-  desktop: 'assets/img/il-binding-poslite.svg',
-  mobile: 'assets/img/il-binding-poslite-mobile.svg',
+const WELCOME_IMAGE = {
+  desktop: 'assets/img/welcome-card.svg',
+  mobile: 'assets/img/welcome-card-mobile.svg',
 } as const;
 
-const imageSrc = BINDING_IMAGE[isMobile ? 'mobile' : 'desktop'];
+const imageSrc = WELCOME_IMAGE[isMobile ? 'mobile' : 'desktop'];
 ```
 
 Pada Angular, bind nilai yang sudah di-resolve melalui `[src]` atau `[ngSrc]`. `ngSrc` dari `NgOptimizedImage` direkomendasikan ketika image memenuhi requirement directive tersebut.

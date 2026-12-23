@@ -543,7 +543,7 @@ mod tests {
     #[test]
     fn expands_optional_ternary_suffix() {
         let values = evaluate_expression(
-            "'assets/img/il-binding-poslite' + (isMobile ? '-mobile' : '') + '.svg'",
+            "'assets/img/welcome-card' + (isMobile ? '-mobile' : '') + '.svg'",
             false,
             0,
         );
@@ -552,8 +552,8 @@ mod tests {
             .filter(|value| value.exact)
             .map(|value| value.prefix)
             .collect();
-        assert!(exact.contains("assets/img/il-binding-poslite.svg"));
-        assert!(exact.contains("assets/img/il-binding-poslite-mobile.svg"));
+        assert!(exact.contains("assets/img/welcome-card.svg"));
+        assert!(exact.contains("assets/img/welcome-card-mobile.svg"));
     }
 
     #[test]
