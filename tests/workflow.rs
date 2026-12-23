@@ -486,6 +486,36 @@ fn referenced_assets_are_never_unused() {
 }
 
 #[test]
+fn globs_only_hold_the_files_they_can_match() {
+    let assets = [("src/img/a.svg", "a"), ("src/img/b.png", "b")];
+    let cases = [
+        (r"require.context('./', true, /\.spec\.ts$/)", false, false),
+        (r"require.context('./', true, /\.(svg|gif)$/)", true, false),
+        (
+            r"require.context('./img', true, /^\.\/[^/]+\.SVG$/i)",
+            true,
+            false,
+        ),
+        (r"require.context('./img', true, filter)", true, true),
+        (r"require.context('./img', true, /(?!x)\.svg$/)", true, true),
+        ("import.meta.glob('./**/*.stories.tsx')", false, false),
+        ("import.meta.glob('./**/*.{svg,gif}')", true, false),
+        ("import.meta.glob('./img/*')", true, true),
+    ];
+    for (code, svg, png) in cases {
+        let manifest = scan_files(&[&assets[..], &[("src/a.ts", code)]].concat(), &[]);
+        for (path, held) in [("src/img/a.svg", svg), ("src/img/b.png", png)] {
+            let expected = if held {
+                AssetStatus::PossiblyUsed
+            } else {
+                AssetStatus::Unused
+            };
+            assert_eq!(status_of(&manifest, path), expected, "{path}: {code}");
+        }
+    }
+}
+
+#[test]
 fn longer_filename_is_found_when_a_shorter_asset_is_its_prefix() {
     let manifest = scan_files(
         &[
