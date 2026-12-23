@@ -25,8 +25,48 @@ use std::{
 use walkdir::{DirEntry, WalkDir};
 
 const SOURCE_EXTENSIONS: &[&str] = &[
-    "go", "php", "phtml", "html", "htm", "xhtml", "js", "jsx", "mjs", "cjs", "ts", "tsx", "svelte",
-    "vue", "css", "scss", "sass", "less", "styl", "json", "jsonc", "md", "mdx",
+    "go",
+    "php",
+    "phtml",
+    "html",
+    "htm",
+    "xhtml",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "svelte",
+    "vue",
+    "astro",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "styl",
+    "json",
+    "jsonc",
+    "md",
+    "mdx",
+    "twig",
+    "hbs",
+    "ejs",
+    "pug",
+    "erb",
+    "cshtml",
+    "xml",
+    "webmanifest",
+    "yml",
+    "yaml",
+    "toml",
+    "py",
+    "rb",
+    "java",
+    "kt",
+    "cs",
+    "dart",
+    "swift",
 ];
 
 const IMAGE_EXTENSIONS: &[&str] = &[
@@ -84,12 +124,18 @@ pub fn scan(args: &ScanArgs) -> Result<Manifest> {
         })
         .into_iter()
         .collect();
+    let custom_source_exts: HashSet<String> = args
+        .source_extensions
+        .iter()
+        .map(|e| normalize_ext(e))
+        .collect();
     let sources = discover_sources(
         &root,
         &excludes,
         gitignore.as_ref(),
         &asset_paths,
         &generated_outputs,
+        &custom_source_exts,
         args,
     )?;
     let references = match_references(&root, &assets, &sources, args)?;
@@ -292,6 +338,7 @@ fn discover_sources(
     gitignore: Option<&Gitignore>,
     assets: &HashSet<PathBuf>,
     generated_outputs: &[PathBuf],
+    custom: &HashSet<String>,
     args: &ScanArgs,
 ) -> Result<Vec<PathBuf>> {
     let mut sources = Vec::new();
@@ -311,12 +358,85 @@ fn discover_sources(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if SOURCE_EXTENSIONS.contains(&ext.as_str()) {
+        if SOURCE_EXTENSIONS.contains(&ext.as_str()) || custom.contains(&ext) {
             sources.push(entry.into_path());
         }
     }
     sources.sort();
     Ok(sources)
+}
+
+#[derive(Default)]
+struct PatternTargets {
+    exact: Vec<usize>,
+    filename: Vec<usize>,
+}
+
+struct AssetMatcher {
+    automaton: AhoCorasick,
+    patterns: Vec<String>,
+    targets: BTreeMap<String, PatternTargets>,
+    aliases: Vec<Vec<String>>,
+    interpolation: Regex,
+    glob_call: Regex,
+    quoted: Regex,
+    embed: Regex,
+}
+
+impl AssetMatcher {
+    fn new(assets: &[AssetCandidate]) -> Result<Self> {
+        let mut targets: BTreeMap<String, PatternTargets> = BTreeMap::new();
+        let mut aliases = Vec::with_capacity(assets.len());
+        for (index, asset) in assets.iter().enumerate() {
+            let paths = path_patterns(&asset.relative);
+            for path in &paths {
+                targets.entry(path.clone()).or_default().exact.push(index);
+            }
+            if let Some(name) = asset.relative.file_name() {
+                let name = name.to_string_lossy().into_owned();
+                targets.entry(name).or_default().filename.push(index);
+            }
+            aliases.push(paths.into_iter().filter(|p| !p.starts_with('/')).collect());
+        }
+        let patterns: Vec<String> = targets.keys().cloned().collect();
+        Ok(Self {
+            automaton: AhoCorasick::new(&patterns).context("cannot build asset path matcher")?,
+            patterns,
+            targets,
+            aliases,
+            interpolation: Regex::new(
+                r#"([^\s'"`(){}<>,;=$%#]*/[^\s'"`(){}<>,;=$%#]*)(?:\{\{[^{}\n]*\}\}|[$\#]?\{[^{}\n]*\}|\{!![^\n]*?!!\}|\$\w+|%[sdvq]|<\?.*?\?>)([^\s'"`(){}<>,;$%?\#]*)"#,
+            )?,
+            glob_call: Regex::new(
+                r"(?:import\.meta\.glob\w*|require\.context)\s*(?:<[^()]*>)?\s*\(([^)]*)",
+            )?,
+            quoted: Regex::new(r#"['"`]([^'"`]+)['"`]"#)?,
+            embed: Regex::new(r"(?m)^\s*//go:embed\s+([^\r\n]+)$")?,
+        })
+    }
+
+    fn filename_targets(&self, name: &str) -> &[usize] {
+        self.targets.get(name).map_or(&[], |t| &t.filename)
+    }
+
+    fn matching_prefix<'a>(
+        &'a self,
+        prefixes: &'a [String],
+        suffix: &'a str,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.aliases
+            .iter()
+            .enumerate()
+            .filter(move |(_, aliases)| {
+                aliases.iter().any(|alias| {
+                    alias.ends_with(suffix)
+                        && prefixes.iter().any(|prefix| {
+                            alias.len() >= prefix.len() + suffix.len() && alias.starts_with(prefix)
+                        })
+                })
+            })
+            .map(|(index, _)| index)
+    }
 }
 
 fn match_references(
@@ -328,19 +448,7 @@ fn match_references(
     if assets.is_empty() || sources.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut patterns: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (index, asset) in assets.iter().enumerate() {
-        for pattern in path_patterns(&asset.relative) {
-            patterns.entry(pattern).or_default().push(index);
-        }
-    }
-    let pattern_strings: Vec<String> = patterns.keys().cloned().collect();
-    let pattern_targets: Vec<Vec<usize>> = patterns.values().cloned().collect();
-    let matcher = AhoCorasick::new(&pattern_strings).context("cannot build asset path matcher")?;
-    let dynamic_regex = Regex::new(
-        r#"(?x)(?:import\.meta\.glob|require\.context|asset|url|public_path)\s*\(\s*[`'\"]([^`'\"$*{}]+)(?:[$*{])"#,
-    )?;
-    let embed_regex = Regex::new(r"(?m)^\s*//go:embed\s+([^\r\n]+)$")?;
+    let matcher = AssetMatcher::new(assets)?;
     let bar = progress::bar(
         sources.len() as u64,
         "Scanning source references",
@@ -349,16 +457,7 @@ fn match_references(
     let chunks: Vec<Result<Vec<(usize, Reference)>>> = sources
         .par_iter()
         .map(|source| {
-            let result = scan_source(
-                root,
-                source,
-                &matcher,
-                &pattern_strings,
-                &pattern_targets,
-                &dynamic_regex,
-                &embed_regex,
-                assets,
-            );
+            let result = scan_source(root, source, &matcher);
             bar.inc(1);
             result
         })
@@ -371,7 +470,9 @@ fn match_references(
         }
     }
     for refs in result.values_mut() {
-        refs.sort_by(|a, b| (&a.source, a.line, a.column).cmp(&(&b.source, b.line, b.column)));
+        refs.sort_by(|a, b| {
+            (&a.source, a.line, a.column, a.kind).cmp(&(&b.source, b.line, b.column, b.kind))
+        });
         refs.dedup_by(|a, b| {
             a.source == b.source && a.line == b.line && a.column == b.column && a.kind == b.kind
         });
@@ -379,167 +480,298 @@ fn match_references(
     Ok(result)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SourceReferences<'a> {
+    source: &'a Path,
+    content: &'a str,
+    found: Vec<(usize, Reference)>,
+}
+
+impl SourceReferences<'_> {
+    fn push(
+        &mut self,
+        assets: impl IntoIterator<Item = usize>,
+        offset: usize,
+        kind: ReferenceKind,
+        matched_text: &str,
+        advice_code: Option<&str>,
+    ) {
+        let mut assets = assets.into_iter().peekable();
+        if assets.peek().is_none() {
+            return;
+        }
+        let (line, column) = line_column(self.content, offset);
+        self.found.extend(assets.map(|index| {
+            (
+                index,
+                Reference {
+                    source: self.source.to_owned(),
+                    line,
+                    column,
+                    kind,
+                    matched_text: matched_text.to_owned(),
+                    advice_code: advice_code.map(ToOwned::to_owned),
+                },
+            )
+        }));
+    }
+}
+
 fn scan_source(
     root: &Path,
     source: &Path,
-    matcher: &AhoCorasick,
-    patterns: &[String],
-    targets: &[Vec<usize>],
-    dynamic: &Regex,
-    embed: &Regex,
-    assets: &[AssetCandidate],
+    matcher: &AssetMatcher,
 ) -> Result<Vec<(usize, Reference)>> {
     let bytes =
         fs::read(source).with_context(|| format!("cannot read source {}", source.display()))?;
     let original_content = String::from_utf8_lossy(&bytes);
     let content = original_content.replace('\\', "/");
-    let source_rel = source.strip_prefix(root).unwrap_or(source).to_owned();
-    let mut found = Vec::new();
-    for hit in matcher.find_iter(&content) {
-        let text = &patterns[hit.pattern().as_usize()];
-        if !valid_path_boundary(&content, hit.start(), hit.end()) {
-            continue;
-        }
-        let (line, column) = line_column(&content, hit.start());
-        for &index in &targets[hit.pattern().as_usize()] {
-            found.push((
-                index,
-                Reference {
-                    source: source_rel.clone(),
-                    line,
-                    column,
-                    kind: ReferenceKind::Exact,
-                    matched_text: text.clone(),
-                    advice_code: None,
-                },
-            ));
-        }
+    let source_rel = source.strip_prefix(root).unwrap_or(source);
+    let source_dir = slash_path(source_rel.parent().unwrap_or(Path::new("")));
+    let mut refs = SourceReferences {
+        source: source_rel,
+        content: &content,
+        found: Vec::new(),
+    };
+
+    find_literal_paths(&content, &[], matcher, &mut refs);
+    if let Some((decoded, escapes)) = percent_decode(&content) {
+        find_literal_paths(&decoded, &escapes, matcher, &mut refs);
     }
+
     let extension = source
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     for evaluated in dynamic::evaluate_candidates(&original_content, &extension) {
-        let (line, column) = line_column(&original_content, evaluated.offset);
+        let advice = Some(evaluated.advice_code);
+        let text = &evaluated.matched_text;
         for candidate in &evaluated.exact_paths {
-            for (pattern_index, pattern) in patterns.iter().enumerate() {
-                if candidate_matches_pattern(candidate, pattern) {
-                    for &index in &targets[pattern_index] {
-                        found.push((
-                            index,
-                            Reference {
-                                source: source_rel.clone(),
-                                line,
-                                column,
-                                kind: ReferenceKind::StaticExpansion,
-                                matched_text: evaluated.matched_text.clone(),
-                                advice_code: Some(evaluated.advice_code.to_owned()),
-                            },
-                        ));
-                    }
-                }
-            }
+            let (exact, filename) = resolve_candidate(candidate, matcher);
+            refs.push(
+                exact,
+                evaluated.offset,
+                ReferenceKind::StaticExpansion,
+                text,
+                advice,
+            );
+            refs.push(
+                filename,
+                evaluated.offset,
+                ReferenceKind::FilenameOnly,
+                text,
+                advice,
+            );
         }
         for anchored in &evaluated.patterns {
-            for (index, asset) in assets.iter().enumerate() {
-                if path_patterns(&asset.relative).iter().any(|alias| {
-                    let alias = alias.trim_start_matches('/');
-                    alias.starts_with(&anchored.prefix) && alias.ends_with(&anchored.suffix)
-                }) {
-                    found.push((
-                        index,
-                        Reference {
-                            source: source_rel.clone(),
-                            line,
-                            column,
-                            kind: ReferenceKind::DynamicPattern,
-                            matched_text: evaluated.matched_text.clone(),
-                            advice_code: Some(evaluated.advice_code.to_owned()),
-                        },
-                    ));
-                }
-            }
-        }
-    }
-    for capture in dynamic.captures_iter(&content) {
-        let prefix = normalize_reference(&capture[1]);
-        add_dynamic_prefix(
-            &mut found,
-            &prefix,
-            capture.get(1).unwrap().start(),
-            &content,
-            &source_rel,
-            assets,
-            advice_for(DynamicPatternFamily::GlobRuntimeMapping).code,
-        );
-    }
-    for capture in embed.captures_iter(&content) {
-        let offset = capture.get(1).unwrap().start();
-        for token in capture[1]
-            .split_whitespace()
-            .filter(|t| t.contains(['*', '?', '[']))
-        {
-            let base = token
-                .split(['*', '?', '['])
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('/');
-            add_dynamic_prefix(
-                &mut found,
-                base,
-                offset,
-                &content,
-                &source_rel,
-                assets,
-                advice_for(DynamicPatternFamily::GlobRuntimeMapping).code,
+            let prefixes = prefix_variants(&anchored.prefix, &source_dir);
+            refs.push(
+                matcher.matching_prefix(&prefixes, &anchored.suffix),
+                evaluated.offset,
+                ReferenceKind::DynamicPattern,
+                text,
+                advice,
             );
         }
     }
-    Ok(found)
+
+    for capture in matcher.interpolation.captures_iter(&content) {
+        let whole = capture.get(0).unwrap();
+        let continues = content[whole.end()..].starts_with(['$', '{', '%', '<', '#']);
+        let suffix = if continues { "" } else { &capture[2] };
+        let prefixes = prefix_variants(&capture[1], &source_dir);
+        refs.push(
+            matcher.matching_prefix(&prefixes, suffix),
+            whole.start(),
+            ReferenceKind::DynamicPattern,
+            whole.as_str(),
+            Some(advice_for(DynamicPatternFamily::TemplateInterpolation).code),
+        );
+    }
+
+    let glob_advice = Some(advice_for(DynamicPatternFamily::GlobRuntimeMapping).code);
+    for call in matcher.glob_call.captures_iter(&content) {
+        let arguments = call.get(1).unwrap();
+        for literal in matcher.quoted.captures_iter(arguments.as_str()) {
+            let path = &literal[1];
+            if path != "." && !path.contains('/') {
+                continue;
+            }
+            let prefixes = prefix_variants(&glob_prefix(path), &source_dir);
+            refs.push(
+                matcher.matching_prefix(&prefixes, ""),
+                arguments.start() + literal.get(1).unwrap().start(),
+                ReferenceKind::DynamicPattern,
+                path,
+                glob_advice,
+            );
+        }
+    }
+    for capture in matcher.embed.captures_iter(&content) {
+        for token in capture[1].split_whitespace() {
+            let path = token.trim_matches(['"', '`']).trim_start_matches("all:");
+            let prefixes = prefix_variants(&format!("./{}", glob_prefix(path)), &source_dir);
+            refs.push(
+                matcher.matching_prefix(&prefixes, ""),
+                capture.get(1).unwrap().start(),
+                ReferenceKind::DynamicPattern,
+                path,
+                glob_advice,
+            );
+        }
+    }
+    Ok(refs.found)
 }
 
-fn add_dynamic_prefix(
-    found: &mut Vec<(usize, Reference)>,
-    prefix: &str,
-    offset: usize,
-    content: &str,
-    source: &Path,
-    assets: &[AssetCandidate],
-    advice_code: &str,
+/// Reports path matches as exact and bare filename matches as filename-only.
+/// A filename match is dropped only when a directory-qualified path ends at the
+/// same position: a lone `logo.png` may mean any asset with that name.
+fn find_literal_paths(
+    text: &str,
+    escapes: &[usize],
+    matcher: &AssetMatcher,
+    refs: &mut SourceReferences,
 ) {
-    if prefix.is_empty() {
-        return;
+    let mut hits: BTreeMap<usize, Vec<(usize, &str)>> = BTreeMap::new();
+    for hit in matcher.automaton.find_overlapping_iter(text) {
+        if valid_path_boundary(text, hit.start(), hit.end()) {
+            hits.entry(hit.end())
+                .or_default()
+                .push((hit.start(), &matcher.patterns[hit.pattern().as_usize()]));
+        }
     }
-    let normalized = prefix.trim_start_matches("./").trim_start_matches('/');
-    let (line, column) = line_column(content, offset);
-    for (index, asset) in assets.iter().enumerate() {
-        if path_patterns(&asset.relative)
-            .iter()
-            .any(|alias| alias.trim_start_matches('/').starts_with(normalized))
-        {
-            found.push((
-                index,
-                Reference {
-                    source: source.to_owned(),
-                    line,
-                    column,
-                    kind: ReferenceKind::DynamicPattern,
-                    matched_text: prefix.to_owned(),
-                    advice_code: Some(advice_code.to_owned()),
-                },
-            ));
+    let original_offset =
+        |offset: usize| offset + 2 * escapes.partition_point(|position| *position < offset);
+    for mut group in hits.into_values() {
+        group.sort_unstable();
+        let mut seen = HashSet::new();
+        let mut qualified = false;
+        for &(start, pattern) in &group {
+            let exact = &matcher.targets[pattern].exact;
+            qualified |= !exact.is_empty() && is_qualified(pattern);
+            refs.push(
+                exact.iter().copied().filter(|index| seen.insert(*index)),
+                original_offset(start),
+                ReferenceKind::Exact,
+                pattern,
+                None,
+            );
+        }
+        if qualified {
+            continue;
+        }
+        for &(start, pattern) in &group {
+            let filename = &matcher.targets[pattern].filename;
+            refs.push(
+                filename.iter().copied().filter(|index| seen.insert(*index)),
+                original_offset(start),
+                ReferenceKind::FilenameOnly,
+                pattern,
+                None,
+            );
         }
     }
 }
 
-fn candidate_matches_pattern(candidate: &str, pattern: &str) -> bool {
-    let pattern = pattern.trim_start_matches('/');
-    candidate == pattern
-        || candidate
-            .strip_suffix(pattern)
-            .is_some_and(|prefix| prefix.ends_with('/'))
+fn is_qualified(path: &str) -> bool {
+    path.trim_start_matches('/').contains('/')
+}
+
+fn resolve_candidate(candidate: &str, matcher: &AssetMatcher) -> (Vec<usize>, Vec<usize>) {
+    let mut exact = Vec::new();
+    let mut qualified = false;
+    for suffix in path_suffixes(candidate) {
+        if let Some(targets) = matcher.targets.get(suffix) {
+            qualified |= !targets.exact.is_empty() && is_qualified(suffix);
+            exact.extend(&targets.exact);
+        }
+    }
+    exact.sort_unstable();
+    exact.dedup();
+    let mut filename = Vec::new();
+    if !qualified {
+        let name = candidate.rsplit('/').next().unwrap_or(candidate);
+        filename.extend(matcher.filename_targets(name));
+        filename.retain(|index| !exact.contains(index));
+    }
+    (exact, filename)
+}
+
+fn path_suffixes(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(path).chain(path.match_indices('/').map(|(index, _)| &path[index + 1..]))
+}
+
+/// Aliases such as `@/`, `~/` or `../` cannot be resolved without the bundler
+/// config, so every directory-qualified tail of the prefix is tried as well as
+/// the path relative to the source file.
+fn prefix_variants(raw: &str, source_dir: &str) -> Vec<String> {
+    let mut variants: Vec<String> = path_suffixes(raw)
+        .filter(|suffix| !suffix.starts_with('/') && suffix.contains('/'))
+        .map(ToOwned::to_owned)
+        .collect();
+    if !raw.starts_with('/') {
+        let mut parts: Vec<&str> = source_dir.split('/').filter(|p| !p.is_empty()).collect();
+        for part in raw.split('/') {
+            match part {
+                "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                _ => parts.push(part),
+            }
+        }
+        let resolved = parts.join("/");
+        if !resolved.is_empty() {
+            variants.push(resolved);
+        }
+    }
+    variants
+}
+
+/// The literal part before the first wildcard; a path without one is a directory.
+fn glob_prefix(pattern: &str) -> String {
+    match pattern.find(['*', '?', '[', '{']) {
+        Some(index) => pattern[..index].to_owned(),
+        None => format!("{}/", pattern.trim_end_matches('/')),
+    }
+}
+
+/// Returns the decoded text and the decoded position of every escape, or `None`
+/// when nothing was decoded. Invalid UTF-8 and control characters stay encoded so
+/// that line numbers are unaffected.
+fn percent_decode(content: &str) -> Option<(String, Vec<usize>)> {
+    let mut decoded = String::with_capacity(content.len());
+    let mut escapes = Vec::new();
+    let mut rest = content;
+    while let Some(index) = rest.find('%') {
+        decoded.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let run: Vec<u8> = rest
+            .as_bytes()
+            .chunks(3)
+            .map_while(|chunk| match chunk {
+                [b'%', high, low] => {
+                    let high = (*high as char).to_digit(16)?;
+                    let low = (*low as char).to_digit(16)?;
+                    Some((high * 16 + low) as u8)
+                }
+                _ => None,
+            })
+            .collect();
+        match std::str::from_utf8(&run) {
+            Ok(text) if !run.is_empty() && !text.contains(char::is_control) => {
+                escapes.extend(decoded.len()..decoded.len() + run.len());
+                decoded.push_str(text);
+                rest = &rest[run.len() * 3..];
+            }
+            _ => {
+                decoded.push('%');
+                rest = &rest[1..];
+            }
+        }
+    }
+    decoded.push_str(rest);
+    (!escapes.is_empty()).then_some((decoded, escapes))
 }
 
 fn path_patterns(path: &Path) -> HashSet<String> {
@@ -573,12 +805,6 @@ fn line_column(content: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-fn normalize_reference(raw: &str) -> String {
-    raw.split(['?', '#'])
-        .next()
-        .unwrap_or(raw)
-        .replace('\\', "/")
-}
 fn slash_path(path: &Path) -> String {
     path.components()
         .filter_map(|c| match c {

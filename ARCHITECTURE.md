@@ -63,11 +63,13 @@ flowchart LR
 
 Setiap path aset dinormalisasi ke separator `/`. Scanner membangun full root-relative path dan suffix yang masih memiliki minimal dua komponen. Semua pattern dicari dalam satu lintasan per source memakai Aho-Corasick. Boundary karakter mencegah `icon.png` dianggap cocok dengan `icon.png.bak`.
 
-Suffix basename tunggal sengaja tidak dibuat untuk aset di subdirectory karena nama yang sama lazim muncul di banyak package. Full/suffix path meningkatkan recall untuk import relatif (`../../assets/icon.png`) tanpa mengandalkan parser per framework.
+Semua match yang tumpang tindih dibaca, sehingga `x.png.webp` tetap ditemukan walau `x.png` juga ada. Teks dengan percent-encoding dicocokkan sekali lagi setelah di-decode.
 
-Dynamic detector mencatat prefix sebelum interpolation/wildcard untuk helper/build primitive yang dikenal. Aset yang tercakup prefix diberi reference `dynamic_pattern`, sehingga statusnya `possibly-used` kecuali juga mempunyai exact reference.
+Basename tunggal tidak pernah dianggap exact karena nama yang sama lazim muncul di banyak package. Kemunculannya dicatat sebagai `filename_only` pada semua aset bernama sama, sehingga statusnya minimal `possibly-used`. Petunjuk ini diabaikan hanya bila path dengan direktori yang berakhir di posisi yang sama sudah cocok secara exact.
 
-Ekspresi dengan alternatif finite dievaluasi hingga batas 64 hasil, panjang 4 KiB, dan depth 8. Hasil lengkap dicatat sebagai `static_expansion` dan dianggap `used`. Nilai runtime yang tidak diketahui mempertahankan prefix/suffix literal; hanya alias path dengan `starts_with(prefix)` dan `ends_with(suffix)` yang menjadi `possibly-used`. Pola tanpa directory anchor dan extension suffix ditolak agar satu variabel bebas tidak menahan seluruh repository.
+Dynamic detector mencatat prefix dan suffix literal di sekitar interpolation, wildcard glob, `require.context`, dan `//go:embed`. Alias bundler (`@/`, `~/`) tidak di-resolve; setiap ekor prefix yang masih memuat direktori dicoba, ditambah path relatif terhadap file source. Aset yang cocok diberi reference `dynamic_pattern`.
+
+Ekspresi dengan alternatif finite dievaluasi hingga batas 64 hasil, panjang 4 KiB, dan depth 8. Hasil lengkap dicatat sebagai `static_expansion` dan dianggap `used`. Nilai runtime yang tidak diketahui mempertahankan prefix/suffix literal; hanya alias path dengan `starts_with(prefix)` dan `ends_with(suffix)` yang menjadi `possibly-used`. Pola tanpa directory anchor ditolak agar satu variabel bebas tidak menahan seluruh repository; suffix boleh kosong karena nama file sering dibawa utuh oleh variabel.
 
 Summary mengagregasi count dan byte size secara terpisah untuk `used`, `possibly-used`, dan `unused`. Invariant yang diuji: ketiga subtotal byte harus sama dengan `total_bytes`.
 
