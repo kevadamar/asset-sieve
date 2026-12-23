@@ -153,7 +153,7 @@ pub fn write_markdown_report(manifest: &Manifest, path: &Path) -> Result<()> {
     .expect("writing to String cannot fail");
     writeln!(
         report,
-        "- **Possibly used:** a dynamic prefix or glob may use it; never selected for deletion."
+        "- **Possibly used:** a dynamic path, glob, or bare filename may refer to it; never selected for deletion."
     )
     .expect("writing to String cannot fail");
     writeln!(report, "- **Unused:** no static or dynamic reference was found. Review these first, then use the dry-run `asset-sieve delete` command.")

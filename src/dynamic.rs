@@ -62,9 +62,9 @@ pub fn evaluate_candidates(content: &str, extension: &str) -> Vec<EvaluatedRefer
                         exact_paths.push(path);
                     }
                 } else {
-                    let prefix = normalize_fragment(&alternative.prefix, false);
-                    let suffix = normalize_fragment(&alternative.suffix, true);
-                    if is_safely_anchored(&prefix, &suffix) {
+                    let prefix = normalize_fragment(&alternative.prefix);
+                    let suffix = normalize_fragment(&alternative.suffix);
+                    if prefix.contains('/') {
                         patterns.push(AnchoredPattern { prefix, suffix });
                     }
                 }
@@ -195,10 +195,27 @@ fn line_expression_spans(content: &str, is_php: bool) -> Vec<(usize, String)> {
                 let local = line[start..].find(expression).unwrap_or(0);
                 spans.push((line_offset + start + local, expression.to_owned()));
             }
+            spans.extend(
+                concatenated_literals(line, is_php)
+                    .map(|index| (line_offset + index, line[index..].trim_end().to_owned())),
+            );
         }
         line_offset += line.len();
     }
     spans
+}
+
+/// Start of every string literal that is followed by a concatenation operator.
+/// Each quote is tried as an opening one because apostrophes in markup text make
+/// it impossible to pair quotes reliably across a line.
+fn concatenated_literals(line: &str, is_php: bool) -> impl Iterator<Item = usize> + '_ {
+    let operator = if is_php { '.' } else { '+' };
+    line.match_indices(['\'', '"', '`'])
+        .map(|(index, _)| index)
+        .filter(move |&index| {
+            let (_, next) = read_quoted(line, index, line.as_bytes()[index]);
+            line[next..].trim_start().starts_with(operator)
+        })
 }
 
 fn evaluate_expression(expression: &str, is_php: bool, depth: usize) -> Vec<Alternative> {
@@ -340,19 +357,23 @@ impl Parser {
     }
 }
 
+fn push_char(target: &mut String, text: &str, index: usize) -> usize {
+    let character = text[index..].chars().next().expect("index is inside text");
+    target.push(character);
+    character.len_utf8()
+}
+
 fn read_quoted(expression: &str, start: usize, quote: u8) -> (String, usize) {
     let bytes = expression.as_bytes();
     let mut value = String::new();
     let mut cursor = start + 1;
     while cursor < bytes.len() {
         if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
-            value.push(bytes[cursor + 1] as char);
-            cursor += 2;
+            cursor += 1 + push_char(&mut value, expression, cursor + 1);
         } else if bytes[cursor] == quote {
             return (value, cursor + 1);
         } else {
-            value.push(bytes[cursor] as char);
-            cursor += 1;
+            cursor += push_char(&mut value, expression, cursor);
         }
     }
     (value, cursor)
@@ -370,8 +391,7 @@ fn read_template(
     let mut cursor = start + 1;
     while cursor < bytes.len() {
         if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
-            literal.push(bytes[cursor + 1] as char);
-            cursor += 2;
+            cursor += 1 + push_char(&mut literal, expression, cursor + 1);
         } else if bytes[cursor] == b'`' {
             value = bounded_concat(value, vec![exact(literal)]);
             return (value, cursor + 1);
@@ -381,8 +401,7 @@ fn read_template(
             value = bounded_concat(value, evaluate_expression(inner, is_php, depth + 1));
             cursor = next;
         } else {
-            literal.push(bytes[cursor] as char);
-            cursor += 1;
+            cursor += push_char(&mut literal, expression, cursor);
         }
     }
     value = bounded_concat(value, vec![exact(literal)]);
@@ -485,17 +504,8 @@ fn normalize_path(value: &str) -> String {
     )
 }
 
-fn normalize_fragment(value: &str, suffix: bool) -> String {
-    let cleaned = value.split(['?', '#']).next().unwrap_or(value).trim();
-    let normalized = normalize_slashes(cleaned);
-    if suffix {
-        normalized
-    } else {
-        normalized
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .to_owned()
-    }
+fn normalize_fragment(value: &str) -> String {
+    normalize_slashes(value.split(['?', '#']).next().unwrap_or(value).trim())
 }
 
 fn normalize_slashes(value: &str) -> String {
@@ -516,22 +526,14 @@ fn normalize_slashes(value: &str) -> String {
 }
 
 fn looks_like_asset_path(value: &str) -> bool {
-    value.contains('/')
-        && value.rsplit_once('.').is_some_and(|(_, ext)| {
-            !ext.is_empty()
-                && ext.len() <= 12
-                && ext
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric())
-        })
-}
-
-fn is_safely_anchored(prefix: &str, suffix: &str) -> bool {
-    prefix.contains('/')
-        && prefix.len() >= 4
-        && suffix.starts_with('.')
-        && suffix.len() >= 2
-        && suffix.len() <= 16
+    value.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 12
+            && ext
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric())
+    })
 }
 
 #[cfg(test)]
@@ -541,7 +543,7 @@ mod tests {
     #[test]
     fn expands_optional_ternary_suffix() {
         let values = evaluate_expression(
-            "'assets/img/il-binding-poslite' + (isMobile ? '-mobile' : '') + '.svg'",
+            "'assets/img/welcome-card' + (isMobile ? '-mobile' : '') + '.svg'",
             false,
             0,
         );
@@ -550,8 +552,8 @@ mod tests {
             .filter(|value| value.exact)
             .map(|value| value.prefix)
             .collect();
-        assert!(exact.contains("assets/img/il-binding-poslite.svg"));
-        assert!(exact.contains("assets/img/il-binding-poslite-mobile.svg"));
+        assert!(exact.contains("assets/img/welcome-card.svg"));
+        assert!(exact.contains("assets/img/welcome-card-mobile.svg"));
     }
 
     #[test]

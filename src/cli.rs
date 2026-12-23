@@ -18,7 +18,7 @@ pub struct Cli {
 pub enum Command {
     /// Scan assets, list usage information, and create a JSON manifest
     #[command(
-        after_help = "EXAMPLES:\n  asset-sieve scan .\n  asset-sieve scan ./my-app --status unused\n  asset-sieve scan . --asset-dir public --asset-dir src/assets\n  asset-sieve scan . --markdown-report asset-review.md\n  asset-sieve scan . --format json --progress never > assets.json\n\nRESULTS:\n  The table/JSON listing is written to stdout. The complete manifest is written\n  to .asset-sieve.json by default and is required by `asset-sieve delete`.\n  --markdown-report creates a reviewer-friendly report from the same scan.\n\nSTATUS:\n  used           An exact static reference was found.\n  possibly-used  A dynamic prefix/glob may reference the asset; never deletable.\n  unused         No exact or dynamic reference was detected.\n"
+        after_help = "EXAMPLES:\n  asset-sieve scan .\n  asset-sieve scan ./my-app --status unused\n  asset-sieve scan . --asset-dir public --asset-dir src/assets\n  asset-sieve scan . --markdown-report asset-review.md\n  asset-sieve scan . --format json --progress never > assets.json\n\nRESULTS:\n  The table/JSON listing is written to stdout. The complete manifest is written\n  to .asset-sieve.json by default and is required by `asset-sieve delete`.\n  --markdown-report creates a reviewer-friendly report from the same scan.\n\nSTATUS:\n  used           An exact static reference was found.\n  possibly-used  A dynamic path, glob, or bare filename may reference it; never deletable.\n  unused         No reference of any kind was detected.\n"
     )]
     Scan(ScanArgs),
     /// Preview and permanently remove only assets marked unused
@@ -46,6 +46,10 @@ pub struct ScanArgs {
     /// Treat an arbitrary extension as an image extension (repeatable or comma-separated)
     #[arg(long = "asset-ext", value_delimiter = ',', value_name = "EXT")]
     pub asset_extensions: Vec<String>,
+
+    /// Also search files with this extension for references (repeatable or comma-separated)
+    #[arg(long = "source-ext", value_delimiter = ',', value_name = "EXT")]
+    pub source_extensions: Vec<String>,
 
     /// Exclude paths/globs relative to ROOT (repeatable; comma or pipe separated)
     #[arg(long = "exclude", value_name = "GLOB[,GLOB|GLOB]")]

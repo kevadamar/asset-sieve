@@ -173,14 +173,14 @@ fn angular_ternary_concatenation_expands_both_asset_variants() {
     fs::create_dir_all(project.path().join("src/assets/img")).unwrap();
     fs::create_dir_all(project.path().join("src")).unwrap();
     fs::write(
-        project.path().join("src/assets/img/il-binding-poslite.svg"),
+        project.path().join("src/assets/img/welcome-card.svg"),
         "<svg/>",
     )
     .unwrap();
     fs::write(
         project
             .path()
-            .join("src/assets/img/il-binding-poslite-mobile.svg"),
+            .join("src/assets/img/welcome-card-mobile.svg"),
         "<svg/>",
     )
     .unwrap();
@@ -192,7 +192,7 @@ fn angular_ternary_concatenation_expands_both_asset_variants() {
     fs::write(
         project.path().join("src/app.component.ts"),
         r#"@Component({
-  template: `<img [ src ]="resolve('assets/img/il-binding-poslite'+ (isMobile ? '-mobile' : '') +'.svg')">`,
+  template: `<img [ src ]="resolve('assets/img/welcome-card'+ (isMobile ? '-mobile' : '') +'.svg')">`,
 })
 export class AppComponent {}"#,
     )
@@ -212,7 +212,7 @@ export class AppComponent {}"#,
         .success();
 
     let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
-    for filename in ["il-binding-poslite.svg", "il-binding-poslite-mobile.svg"] {
+    for filename in ["welcome-card.svg", "welcome-card-mobile.svg"] {
         let asset = manifest
             .assets
             .iter()
@@ -294,4 +294,251 @@ fn dynamic_evaluator_handles_template_unknowns_and_php_concatenation() {
     }
     assert_eq!(status("assets/flags/id.svg"), AssetStatus::PossiblyUsed);
     assert_eq!(status("assets/other/id.svg"), AssetStatus::Unused);
+}
+
+fn scan_files(files: &[(&str, &str)], extra: &[&str]) -> Manifest {
+    let project = tempdir().unwrap();
+    for (path, content) in files {
+        let path = project.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let manifest = project.path().join(".asset-sieve.json");
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .arg("scan")
+        .arg(project.path())
+        .arg("--manifest")
+        .arg(&manifest)
+        .args(["--progress", "never", "--continue-without-gitignore"])
+        .args(extra)
+        .assert()
+        .success();
+    serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap()
+}
+
+fn status_of(manifest: &Manifest, path: &str) -> AssetStatus {
+    manifest
+        .assets
+        .iter()
+        .find(|asset| asset.path == std::path::Path::new(path))
+        .unwrap()
+        .status
+}
+
+#[test]
+fn referenced_assets_are_never_unused() {
+    use AssetStatus::{PossiblyUsed, Used};
+    let flag = "src/assets/flags/id-x.svg";
+    let cases = [
+        (
+            "src/logo.png",
+            "src/a.tsx",
+            "import logo from './logo.png'",
+            PossiblyUsed,
+        ),
+        (
+            "css/bg.png",
+            "css/a.css",
+            "a{background:url(bg.png)}",
+            PossiblyUsed,
+        ),
+        (
+            "public/logo.png",
+            "src/a.html",
+            r#"<img src="/logo.png">"#,
+            PossiblyUsed,
+        ),
+        (
+            "img/my logo.png",
+            "a.html",
+            r#"<img src="img/my%20logo.png">"#,
+            Used,
+        ),
+        ("img/é/a-b.png", "a.js", "x = 'img/é/a' + '-b.png'", Used),
+        (
+            "src/i-x.png",
+            "src/a.js",
+            "x = './i' + '-x.png'",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/c/a.ts",
+            "const f = `../assets/flags/${l}.svg`",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/c/a.ts",
+            "const f = `@/assets/flags/${l}.svg`",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/c/a.ts",
+            "const f = `${base}/flags/${l}.svg`",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/c/a.ts",
+            "const f = `assets/flags/${file}`",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/c/a.ts",
+            "const f = `assets/flags/${l}-x.svg`",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/c/a.ts",
+            "const f = `assets/${dir}/${l}.svg`",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/assets/flags/a.ts",
+            "new URL(`./${l}.svg`, import.meta.url)",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.tsx",
+            r#"<img className="x" src={`assets/flags/${l}.svg`} />"#,
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.tsx",
+            r#"<img alt="x" src={'assets/flags/' + l + '.svg'} />"#,
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.tsx",
+            r#"<p>Don't</p><img alt="x" src={'assets/flags/' + l} />"#,
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.html",
+            r#"<img src="assets/flags/{{ code }}.svg">"#,
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.php",
+            r#"echo "assets/flags/$code.svg";"#,
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.php",
+            r#"<img src="assets/flags/<?= $code ?>.svg">"#,
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.go",
+            r#"fmt.Sprintf("assets/flags/%s.svg", code)"#,
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.go",
+            "//go:embed assets\nvar files embed.FS",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/assets/flags/a.go",
+            "//go:embed *.svg\nvar files embed.FS",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/c/a.ts",
+            "import.meta.glob('../assets/flags/*.svg')",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.ts",
+            "import.meta.glob(['./z/*.svg', './assets/flags/*.svg'])",
+            PossiblyUsed,
+        ),
+        (
+            flag,
+            "src/a.js",
+            r"require.context('./assets/flags', false, /\.svg$/)",
+            PossiblyUsed,
+        ),
+        (flag, "src/a.twig", "assets/flags/id-x.svg", Used),
+        (flag, "src/a.py", "'assets/flags/id-x.svg'", Used),
+    ];
+    for (asset, source, code, expected) in cases {
+        let manifest = scan_files(&[(asset, "<svg/>"), (source, code)], &[]);
+        assert_eq!(status_of(&manifest, asset), expected, "{source}: {code}");
+    }
+}
+
+#[test]
+fn longer_filename_is_found_when_a_shorter_asset_is_its_prefix() {
+    let manifest = scan_files(
+        &[
+            ("img/x.png", "a"),
+            ("img/x.png.webp", "b"),
+            ("a.html", r#"<img src="img/x.png.webp">"#),
+        ],
+        &[],
+    );
+    assert_eq!(status_of(&manifest, "img/x.png.webp"), AssetStatus::Used);
+    assert_eq!(status_of(&manifest, "img/x.png"), AssetStatus::Unused);
+}
+
+#[test]
+fn filename_match_holds_every_candidate_unless_the_path_is_qualified() {
+    let assets = [
+        ("logo.png", "a"),
+        ("src/logo.png", "b"),
+        ("old/img/logo.png", "c"),
+    ];
+    let bare = scan_files(
+        &[&assets[..], &[("src/a.ts", "import l from './logo.png'")]].concat(),
+        &[],
+    );
+    assert_eq!(status_of(&bare, "src/logo.png"), AssetStatus::PossiblyUsed);
+    assert_eq!(
+        status_of(&bare, "old/img/logo.png"),
+        AssetStatus::PossiblyUsed
+    );
+
+    let qualified = scan_files(
+        &[&assets[..], &[("a.ts", "import l from './src/logo.png'")]].concat(),
+        &[],
+    );
+    assert_eq!(status_of(&qualified, "src/logo.png"), AssetStatus::Used);
+    assert_eq!(
+        status_of(&qualified, "old/img/logo.png"),
+        AssetStatus::Unused
+    );
+}
+
+#[test]
+fn source_ext_adds_reference_files_and_escapes_keep_columns() {
+    let files = [("img/a b.png", "a"), ("a.tpl", "%20 img/a%20b.png")];
+    assert_eq!(
+        status_of(&scan_files(&files, &[]), "img/a b.png"),
+        AssetStatus::Unused
+    );
+    let manifest = scan_files(&files, &["--source-ext", "tpl"]);
+    let asset = &manifest.assets[0];
+    assert_eq!(asset.status, AssetStatus::Used);
+    assert_eq!(
+        (asset.references[0].line, asset.references[0].column),
+        (1, 5)
+    );
 }

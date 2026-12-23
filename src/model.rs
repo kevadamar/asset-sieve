@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const MANIFEST_SCHEMA_VERSION: u32 = 3;
+pub const MANIFEST_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -67,12 +67,13 @@ pub struct Reference {
     pub advice_code: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceKind {
     Exact,
     StaticExpansion,
     DynamicPattern,
+    FilenameOnly,
 }
 
 impl ReferenceKind {
@@ -81,6 +82,7 @@ impl ReferenceKind {
             Self::Exact => "exact reference",
             Self::StaticExpansion => "finite static expansion",
             Self::DynamicPattern => "dynamic pattern",
+            Self::FilenameOnly => "filename only",
         }
     }
 }
