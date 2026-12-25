@@ -1,10 +1,21 @@
 use crate::advice::{advice_for, DynamicPatternFamily};
 use regex::Regex;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 const MAX_EXPRESSION_BYTES: usize = 4_096;
 const MAX_ALTERNATIVES: usize = 64;
 const MAX_PARSE_DEPTH: usize = 8;
+
+static ANGULAR_DOUBLE_BINDING: OnceLock<Regex> = OnceLock::new();
+static ANGULAR_SINGLE_BINDING: OnceLock<Regex> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LangMode {
+    Default,
+    Php,
+    Dart,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AnchoredPattern {
@@ -19,6 +30,14 @@ pub struct EvaluatedReference {
     pub exact_paths: Vec<String>,
     pub patterns: Vec<AnchoredPattern>,
     pub advice_code: &'static str,
+}
+
+#[derive(Debug, Default)]
+pub struct EvaluationOutput {
+    pub references: Vec<EvaluatedReference>,
+    /// Spans where generic interpolation scanning must be skipped: fully
+    /// expanded static expressions and Dart raw strings (`r'...'`).
+    pub skip_interpolation_spans: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -39,78 +58,383 @@ enum Token {
     RightParen,
 }
 
-pub fn evaluate_candidates(content: &str, extension: &str) -> Vec<EvaluatedReference> {
-    let is_php = matches!(extension, "php" | "phtml");
-    let mut spans = angular_binding_spans(content);
-    spans.extend(line_expression_spans(content, is_php));
-    spans.sort_by_key(|(offset, _)| *offset);
-    spans.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+pub fn evaluate_candidates(content: &str, extension: &str) -> EvaluationOutput {
+    let mode = match extension {
+        "php" | "phtml" => LangMode::Php,
+        "dart" => LangMode::Dart,
+        _ => LangMode::Default,
+    };
+    let mut skip_interpolation_spans = Vec::new();
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    if mode == LangMode::Dart {
+        let (dart_spans, raw_spans) = dart_string_spans(content);
+        spans.extend(dart_spans);
+        skip_interpolation_spans.extend(raw_spans);
+    } else {
+        spans.extend(angular_binding_spans(content));
+    }
+    spans.extend(line_expression_spans(content, mode));
+    spans.sort_by_key(|(offset, end, _)| (*offset, *end));
+    spans.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
 
-    spans
-        .into_iter()
-        .filter_map(|(offset, expression)| {
-            if expression.len() > MAX_EXPRESSION_BYTES {
-                return None;
-            }
-            let alternatives = evaluate_expression(&expression, is_php, 0);
-            let mut exact_paths = Vec::new();
-            let mut patterns = Vec::new();
-            for alternative in alternatives {
-                if alternative.exact {
-                    let path = normalize_path(&alternative.prefix);
-                    if looks_like_asset_path(&path) {
-                        exact_paths.push(path);
-                    }
+    let mut references = Vec::new();
+    for (offset, end_offset, expression) in spans {
+        if expression.len() > MAX_EXPRESSION_BYTES {
+            continue;
+        }
+        let (alternatives, consumed_all, expanded_interpolation) =
+            evaluate_expression_full(&expression, mode, 0);
+        let mut exact_paths = Vec::new();
+        let mut patterns = Vec::new();
+        let mut all_exact = !alternatives.is_empty();
+        for alternative in alternatives {
+            if alternative.exact {
+                let path = normalize_path(&alternative.prefix);
+                if looks_like_asset_path(&path) {
+                    exact_paths.push(path);
                 } else {
-                    let prefix = normalize_fragment(&alternative.prefix);
-                    let suffix = normalize_fragment(&alternative.suffix);
-                    if prefix.contains('/') {
-                        patterns.push(AnchoredPattern { prefix, suffix });
+                    all_exact = false;
+                }
+            } else {
+                all_exact = false;
+                let prefix = normalize_fragment(&alternative.prefix);
+                let suffix = normalize_fragment(&alternative.suffix);
+                if prefix.contains('/') {
+                    if is_pure_relative_traversal(&prefix)
+                        && suffix.is_empty()
+                        && is_navigation_context(content, offset)
+                    {
+                        continue;
                     }
+                    patterns.push(AnchoredPattern { prefix, suffix });
                 }
             }
-            exact_paths.extend(literal_subsequence_candidates(&expression));
-            exact_paths.sort();
-            exact_paths.dedup();
-            patterns.sort_by(|a, b| (&a.prefix, &a.suffix).cmp(&(&b.prefix, &b.suffix)));
-            patterns.dedup();
-            if exact_paths.is_empty() && patterns.is_empty() {
-                return None;
-            }
-            let family = if expression.contains('?') {
-                DynamicPatternFamily::TernarySuffix
-            } else if expression.contains("${") {
-                DynamicPatternFamily::TemplateInterpolation
-            } else if expression.contains("[src]") || expression.contains("[ngSrc]") {
-                DynamicPatternFamily::FrameworkBinding
-            } else {
-                DynamicPatternFamily::Concatenation
-            };
-            Some(EvaluatedReference {
-                offset,
-                matched_text: expression.chars().take(240).collect(),
-                exact_paths,
-                patterns,
-                advice_code: advice_for(family).code,
-            })
-        })
-        .collect()
+        }
+        // Only suppress generic interpolation regex when this span actually
+        // expanded an interpolation and every resulting path is fully concrete.
+        if expanded_interpolation
+            && consumed_all
+            && all_exact
+            && !exact_paths.is_empty()
+            && patterns.is_empty()
+            && exact_paths
+                .iter()
+                .all(|path| !contains_unresolved_interpolation(path))
+        {
+            skip_interpolation_spans.push((offset, end_offset));
+        }
+        exact_paths.extend(literal_subsequence_candidates(&expression));
+        exact_paths.sort();
+        exact_paths.dedup();
+        patterns.sort_by(|a, b| (&a.prefix, &a.suffix).cmp(&(&b.prefix, &b.suffix)));
+        patterns.dedup();
+        if exact_paths.is_empty() && patterns.is_empty() {
+            continue;
+        }
+        let family = if expression.contains('?') {
+            DynamicPatternFamily::TernarySuffix
+        } else if expression.contains("${") || (mode == LangMode::Dart && expression.contains('$'))
+        {
+            DynamicPatternFamily::TemplateInterpolation
+        } else if expression.contains("[src]") || expression.contains("[ngSrc]") {
+            DynamicPatternFamily::FrameworkBinding
+        } else {
+            DynamicPatternFamily::Concatenation
+        };
+        references.push(EvaluatedReference {
+            offset,
+            matched_text: expression.chars().take(240).collect(),
+            exact_paths,
+            patterns,
+            advice_code: advice_for(family).code,
+        });
+    }
+
+    EvaluationOutput {
+        references,
+        skip_interpolation_spans,
+    }
 }
 
-fn angular_binding_spans(content: &str) -> Vec<(usize, String)> {
-    let double = Regex::new(r#"(?is)\[\s*(?:src|ngSrc|attr\s*\.\s*src)\s*\]\s*=\s*"([^"]+)""#)
-        .expect("valid Angular double-quoted binding regex");
-    let single = Regex::new(r#"(?is)\[\s*(?:src|ngSrc|attr\s*\.\s*src)\s*\]\s*=\s*'([^']+)'"#)
-        .expect("valid Angular single-quoted binding regex");
+pub fn is_pure_relative_traversal(prefix: &str) -> bool {
+    if !prefix.contains('/') {
+        return false;
+    }
+    let mut saw_dot = false;
+    for segment in prefix.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if matches!(segment, "." | "..") {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_dot
+}
+
+pub fn is_navigation_context(content: &str, offset: usize) -> bool {
+    let prefix = &content[..offset.min(content.len())];
+    let window_start = floor_char_boundary(prefix, prefix.len().saturating_sub(256));
+    let window = &prefix[window_start..];
+    let bytes = window.as_bytes();
+    let mut i = bytes.len();
+
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i > 0 && matches!(bytes[i - 1], b'`' | b'\'' | b'"') {
+        i -= 1;
+    }
+
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut saw_comma_at_level = false;
+
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b';' | b'<' | b'>' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                return false;
+            }
+            b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                saw_comma_at_level = true;
+            }
+            b')' => paren_depth += 1,
+            b']' => bracket_depth += 1,
+            b'}' => brace_depth += 1,
+            b'(' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                } else if saw_comma_at_level {
+                    return false;
+                } else {
+                    return is_navigation_callee(&window[..i]);
+                }
+            }
+            b'[' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                } else {
+                    saw_comma_at_level = false;
+                }
+            }
+            b'{' => {
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                } else {
+                    saw_comma_at_level = false;
+                }
+            }
+            b'=' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                if bytes.get(i + 1) == Some(&b'>') || bytes.get(i + 1) == Some(&b'=') {
+                    continue;
+                }
+                if i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>') {
+                    i -= 1;
+                    continue;
+                }
+                return is_router_link_attr(&window[..i]);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_navigation_callee(before_paren: &str) -> bool {
+    let trimmed = before_paren.trim_end();
+    let start = trimmed
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '?')))
+        .map_or(0, |index| index + 1);
+    let callee = trimmed[start..].replace("?.", ".");
+    let is_simple_match = |name: &str| {
+        callee
+            .strip_suffix(name)
+            .is_some_and(|head| head.is_empty() || head.ends_with('.'))
+    };
+    if is_simple_match("navigate") || is_simple_match("navigateByUrl") {
+        return true;
+    }
+    for method in ["router.push", "router.replace"] {
+        if let Some(head) = callee.strip_suffix(method) {
+            if head.is_empty() || head.ends_with('.') || head.ends_with('$') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_router_link_attr(before_eq: &str) -> bool {
+    let trimmed = before_eq.trim_end();
+    let without_close = trimmed.strip_suffix(']').unwrap_or(trimmed).trim_end();
+    let start = without_close
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
+        .map_or(0, |index| index + 1);
+    let attr = &without_close[start..];
+    attr == "routerLink" || attr.ends_with(".routerLink")
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn angular_binding_spans(content: &str) -> Vec<(usize, usize, String)> {
+    let double = ANGULAR_DOUBLE_BINDING.get_or_init(|| {
+        Regex::new(r#"(?is)\[\s*(?:src|ngSrc|attr\s*\.\s*src)\s*\]\s*=\s*"([^"]+)""#)
+            .expect("valid Angular double-quoted binding regex")
+    });
+    let single = ANGULAR_SINGLE_BINDING.get_or_init(|| {
+        Regex::new(r#"(?is)\[\s*(?:src|ngSrc|attr\s*\.\s*src)\s*\]\s*=\s*'([^']+)'"#)
+            .expect("valid Angular single-quoted binding regex")
+    });
     double
         .captures_iter(content)
         .chain(single.captures_iter(content))
         .filter_map(|capture| {
             capture
                 .get(1)
-                .map(|value| (value.start(), value.as_str().to_owned()))
+                .map(|value| (value.start(), value.end(), value.as_str().to_owned()))
         })
         .collect()
+}
+
+type ExpressionSpan = (usize, usize, String);
+type ByteSpan = (usize, usize);
+
+fn dart_string_spans(content: &str) -> (Vec<ExpressionSpan>, Vec<ByteSpan>) {
+    let bytes = content.as_bytes();
+    let mut interpolated = Vec::new();
+    let mut raw_spans = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if byte == b'/' && bytes.get(cursor + 1) == Some(&b'/') {
+            cursor += 2;
+            while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                cursor += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+            cursor += 2;
+            while cursor + 1 < bytes.len() && !(bytes[cursor] == b'*' && bytes[cursor + 1] == b'/')
+            {
+                cursor += 1;
+            }
+            cursor = (cursor + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"') {
+            let is_raw = is_dart_raw_prefix(bytes, cursor);
+            let triple = is_triple_quote(bytes, cursor, byte);
+            if is_raw {
+                let raw_start = cursor - 1;
+                let end = scan_dart_raw_end(bytes, cursor, byte, triple);
+                if bytes[cursor..end].contains(&b'$') {
+                    raw_spans.push((raw_start, end));
+                }
+                cursor = end;
+                continue;
+            }
+            let start = cursor;
+            let (end, has_interp) = scan_dart_string_end(content, cursor, byte, triple);
+            if has_interp && end - start <= MAX_EXPRESSION_BYTES {
+                interpolated.push((start, end, content[start..end].to_owned()));
+            }
+            cursor = end;
+            continue;
+        }
+        cursor += 1;
+    }
+
+    (interpolated, raw_spans)
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_dart_raw_prefix(bytes: &[u8], quote_pos: usize) -> bool {
+    quote_pos > 0
+        && bytes[quote_pos - 1] == b'r'
+        && (quote_pos == 1 || !is_ident_byte(bytes[quote_pos - 2]))
+}
+
+fn is_triple_quote(bytes: &[u8], pos: usize, quote: u8) -> bool {
+    bytes.get(pos + 1) == Some(&quote) && bytes.get(pos + 2) == Some(&quote)
+}
+
+fn scan_dart_raw_end(bytes: &[u8], start: usize, quote: u8, triple: bool) -> usize {
+    let mut cursor = start + if triple { 3 } else { 1 };
+    while cursor < bytes.len() {
+        if triple {
+            if bytes[cursor] == quote && is_triple_quote(bytes, cursor, quote) {
+                return cursor + 3;
+            }
+        } else if bytes[cursor] == quote {
+            return cursor + 1;
+        } else if bytes[cursor] == b'\n' {
+            return cursor;
+        }
+        cursor += 1;
+    }
+    cursor
+}
+
+fn scan_dart_string_end(content: &str, start: usize, quote: u8, triple: bool) -> (usize, bool) {
+    let bytes = content.as_bytes();
+    let mut cursor = start + if triple { 3 } else { 1 };
+    let mut has_interp = false;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
+            let next_len = content[cursor + 1..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            cursor += 1 + next_len;
+            continue;
+        }
+        if triple {
+            if bytes[cursor] == quote && is_triple_quote(bytes, cursor, quote) {
+                return (cursor + 3, has_interp);
+            }
+        } else if bytes[cursor] == quote {
+            return (cursor + 1, has_interp);
+        } else if bytes[cursor] == b'\n' {
+            return (cursor, has_interp);
+        }
+        if bytes[cursor] == b'$' {
+            if bytes.get(cursor + 1) == Some(&b'{') {
+                has_interp = true;
+                let (_, next) = read_dart_braced(content, cursor + 2);
+                cursor = next;
+                continue;
+            }
+            if bytes.get(cursor + 1).is_some_and(|&b| is_ident_start(b)) {
+                has_interp = true;
+                cursor += 2;
+                while cursor < bytes.len() && is_ident_byte(bytes[cursor]) {
+                    cursor += 1;
+                }
+                continue;
+            }
+        }
+        cursor += 1;
+    }
+    (cursor, has_interp)
 }
 
 /// Fallback for valid framework expressions that wrap a finite concatenation in
@@ -175,12 +499,15 @@ fn literal_subsequence_candidates(expression: &str) -> Vec<String> {
     candidates
 }
 
-fn line_expression_spans(content: &str, is_php: bool) -> Vec<(usize, String)> {
+fn line_expression_spans(content: &str, mode: LangMode) -> Vec<(usize, usize, String)> {
+    let is_php = mode == LangMode::Php;
+    let is_dart = mode == LangMode::Dart;
     let mut spans = Vec::new();
     let mut line_offset = 0usize;
     for line in content.split_inclusive('\n') {
-        let has_concat =
-            line.contains('+') || (is_php && line.contains('.')) || line.contains("${");
+        let has_concat = line.contains('+')
+            || (is_php && line.contains('.'))
+            || (!is_dart && line.contains("${"));
         let has_literal = line.contains(['\'', '"', '`']);
         if has_concat && has_literal && line.len() <= MAX_EXPRESSION_BYTES {
             let start = line.find('=').map_or_else(
@@ -193,12 +520,18 @@ fn line_expression_spans(content: &str, is_php: bool) -> Vec<(usize, String)> {
                 .trim();
             if !expression.is_empty() {
                 let local = line[start..].find(expression).unwrap_or(0);
-                spans.push((line_offset + start + local, expression.to_owned()));
+                let abs_start = line_offset + start + local;
+                spans.push((
+                    abs_start,
+                    abs_start + expression.len(),
+                    expression.to_owned(),
+                ));
             }
-            spans.extend(
-                concatenated_literals(line, is_php)
-                    .map(|index| (line_offset + index, line[index..].trim_end().to_owned())),
-            );
+            spans.extend(concatenated_literals(line, is_php).map(|index| {
+                let slice = line[index..].trim_end();
+                let abs_start = line_offset + index;
+                (abs_start, abs_start + slice.len(), slice.to_owned())
+            }));
         }
         line_offset += line.len();
     }
@@ -218,29 +551,81 @@ fn concatenated_literals(line: &str, is_php: bool) -> impl Iterator<Item = usize
         })
 }
 
-fn evaluate_expression(expression: &str, is_php: bool, depth: usize) -> Vec<Alternative> {
-    if depth > MAX_PARSE_DEPTH {
-        return vec![unknown()];
+fn evaluate_nested_expression(
+    expression: &str,
+    mode: LangMode,
+    depth: usize,
+) -> (Vec<Alternative>, bool) {
+    let (alternatives, consumed_all, _) = evaluate_expression_full(expression, mode, depth);
+    if consumed_all {
+        (alternatives, true)
+    } else {
+        (vec![unknown()], false)
     }
-    let tokens = tokenize(expression, is_php, depth);
-    let mut parser = Parser { tokens, cursor: 0 };
-    parser.parse_conditional(depth)
 }
 
-fn tokenize(expression: &str, is_php: bool, depth: usize) -> Vec<Token> {
+fn evaluate_expression_full(
+    expression: &str,
+    mode: LangMode,
+    depth: usize,
+) -> (Vec<Alternative>, bool, bool) {
+    if depth > MAX_PARSE_DEPTH {
+        return (vec![unknown()], false, false);
+    }
+    let (tokens, expanded_interpolation, all_nested_consumed) = tokenize(expression, mode, depth);
+    let mut parser = Parser { tokens, cursor: 0 };
+    let alternatives = parser.parse_conditional(depth);
+    let consumed_all = all_nested_consumed && parser.cursor == parser.tokens.len();
+    (alternatives, consumed_all, expanded_interpolation)
+}
+
+fn tokenize(expression: &str, mode: LangMode, depth: usize) -> (Vec<Token>, bool, bool) {
+    let is_php = mode == LangMode::Php;
+    let is_dart = mode == LangMode::Dart;
     let bytes = expression.as_bytes();
     let mut tokens = Vec::new();
+    let mut expanded_interpolation = false;
+    let mut all_nested_consumed = true;
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         match bytes[cursor] {
+            b'r' if is_dart
+                && bytes
+                    .get(cursor + 1)
+                    .is_some_and(|&next| matches!(next, b'\'' | b'"'))
+                && (cursor == 0 || !is_ident_byte(bytes[cursor - 1])) =>
+            {
+                let quote = bytes[cursor + 1];
+                let triple = is_triple_quote(bytes, cursor + 1, quote);
+                let inner_start = cursor + 1 + if triple { 3 } else { 1 };
+                let end = scan_dart_raw_end(bytes, cursor + 1, quote, triple);
+                let close_len = if triple { 3 } else { 1 };
+                let inner_end = end.saturating_sub(close_len).max(inner_start);
+                tokens.push(Token::Atom(vec![exact(
+                    expression[inner_start..inner_end].to_owned(),
+                )]));
+                cursor = end;
+            }
             b'\'' | b'"' => {
                 let quote = bytes[cursor];
-                let (value, next) = read_quoted(expression, cursor, quote);
-                tokens.push(Token::Atom(vec![exact(value)]));
-                cursor = next;
+                if is_dart {
+                    let (alternatives, next, expanded, nested_consumed) =
+                        read_dart_string(expression, cursor, quote, depth + 1);
+                    expanded_interpolation |= expanded;
+                    all_nested_consumed &= nested_consumed;
+                    tokens.push(Token::Atom(alternatives));
+                    cursor = next;
+                } else {
+                    let (value, next) = read_quoted(expression, cursor, quote);
+                    tokens.push(Token::Atom(vec![exact(value)]));
+                    cursor = next;
+                }
             }
             b'`' => {
-                let (alternatives, next) = read_template(expression, cursor, is_php, depth + 1);
+                let (alternatives, next, expanded, nested_consumed) =
+                    read_template(expression, cursor, mode, depth + 1);
+                expanded_interpolation |= expanded;
+                all_nested_consumed &= nested_consumed;
                 tokens.push(Token::Atom(alternatives));
                 cursor = next;
             }
@@ -286,7 +671,7 @@ fn tokenize(expression: &str, is_php: bool, depth: usize) -> Vec<Token> {
             }
         }
     }
-    tokens
+    (tokens, expanded_interpolation, all_nested_consumed)
 }
 
 struct Parser {
@@ -334,8 +719,10 @@ impl Parser {
                 let value = self.parse_conditional(depth + 1);
                 if matches!(self.peek(), Some(Token::RightParen)) {
                     self.cursor += 1;
+                    value
+                } else {
+                    vec![unknown()]
                 }
-                value
             }
             Some(Token::Unknown) => {
                 while matches!(self.peek(), Some(Token::Unknown | Token::Atom(_))) {
@@ -382,30 +769,113 @@ fn read_quoted(expression: &str, start: usize, quote: u8) -> (String, usize) {
 fn read_template(
     expression: &str,
     start: usize,
-    is_php: bool,
+    mode: LangMode,
     depth: usize,
-) -> (Vec<Alternative>, usize) {
+) -> (Vec<Alternative>, usize, bool, bool) {
     let bytes = expression.as_bytes();
     let mut value = vec![exact(String::new())];
     let mut literal = String::new();
+    let mut expanded = false;
+    let mut all_consumed = true;
     let mut cursor = start + 1;
     while cursor < bytes.len() {
         if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
             cursor += 1 + push_char(&mut literal, expression, cursor + 1);
         } else if bytes[cursor] == b'`' {
             value = bounded_concat(value, vec![exact(literal)]);
-            return (value, cursor + 1);
+            return (value, cursor + 1, expanded, all_consumed);
         } else if bytes[cursor] == b'$' && bytes.get(cursor + 1) == Some(&b'{') {
+            expanded = true;
             value = bounded_concat(value, vec![exact(std::mem::take(&mut literal))]);
             let (inner, next) = read_braced(expression, cursor + 2);
-            value = bounded_concat(value, evaluate_expression(inner, is_php, depth + 1));
+            let (nested, consumed) = evaluate_nested_expression(inner, mode, depth + 1);
+            all_consumed &= consumed;
+            value = bounded_concat(value, nested);
             cursor = next;
         } else {
             cursor += push_char(&mut literal, expression, cursor);
         }
     }
     value = bounded_concat(value, vec![exact(literal)]);
-    (value, cursor)
+    (value, cursor, expanded, all_consumed)
+}
+
+fn read_dart_string(
+    expression: &str,
+    start: usize,
+    quote: u8,
+    depth: usize,
+) -> (Vec<Alternative>, usize, bool, bool) {
+    let bytes = expression.as_bytes();
+    let triple = is_triple_quote(bytes, start, quote);
+    let mut value = vec![exact(String::new())];
+    let mut literal = String::new();
+    let mut expanded = false;
+    let mut all_consumed = true;
+    let mut cursor = start + if triple { 3 } else { 1 };
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
+            cursor += 1 + push_char(&mut literal, expression, cursor + 1);
+        } else if triple && bytes[cursor] == quote && is_triple_quote(bytes, cursor, quote) {
+            value = bounded_concat(value, vec![exact(literal)]);
+            return (value, cursor + 3, expanded, all_consumed);
+        } else if !triple && bytes[cursor] == quote {
+            value = bounded_concat(value, vec![exact(literal)]);
+            return (value, cursor + 1, expanded, all_consumed);
+        } else if bytes[cursor] == b'$' && bytes.get(cursor + 1) == Some(&b'{') {
+            expanded = true;
+            value = bounded_concat(value, vec![exact(std::mem::take(&mut literal))]);
+            let (inner, next) = read_dart_braced(expression, cursor + 2);
+            let (nested, consumed) = evaluate_nested_expression(inner, LangMode::Dart, depth + 1);
+            all_consumed &= consumed;
+            value = bounded_concat(value, nested);
+            cursor = next;
+        } else if bytes[cursor] == b'$' && bytes.get(cursor + 1).is_some_and(|&b| is_ident_start(b))
+        {
+            expanded = true;
+            value = bounded_concat(value, vec![exact(std::mem::take(&mut literal))]);
+            value = bounded_concat(value, vec![unknown()]);
+            cursor += 2;
+            while cursor < bytes.len() && is_ident_byte(bytes[cursor]) {
+                cursor += 1;
+            }
+        } else {
+            cursor += push_char(&mut literal, expression, cursor);
+        }
+    }
+    value = bounded_concat(value, vec![exact(literal)]);
+    (value, cursor, expanded, all_consumed)
+}
+
+fn read_dart_braced(expression: &str, start: usize) -> (&str, usize) {
+    let bytes = expression.as_bytes();
+    let mut depth = 1usize;
+    let mut cursor = start;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (&expression[start..cursor], cursor + 1);
+                }
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[cursor];
+                let triple = is_triple_quote(bytes, cursor, quote);
+                if is_dart_raw_prefix(bytes, cursor) {
+                    cursor = scan_dart_raw_end(bytes, cursor, quote, triple);
+                } else {
+                    let (next, _) = scan_dart_string_end(expression, cursor, quote, triple);
+                    cursor = next;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    (&expression[start..], cursor)
 }
 
 fn read_braced(expression: &str, start: usize) -> (&str, usize) {
@@ -525,6 +995,10 @@ fn normalize_slashes(value: &str) -> String {
     result
 }
 
+fn contains_unresolved_interpolation(value: &str) -> bool {
+    value.contains('$') || value.contains("{{") || value.contains("<?")
+}
+
 fn looks_like_asset_path(value: &str) -> bool {
     value.rsplit_once('.').is_some_and(|(stem, ext)| {
         !stem.is_empty()
@@ -542,11 +1016,12 @@ mod tests {
 
     #[test]
     fn expands_optional_ternary_suffix() {
-        let values = evaluate_expression(
+        let values = evaluate_expression_full(
             "'assets/img/welcome-card' + (isMobile ? '-mobile' : '') + '.svg'",
-            false,
+            LangMode::Default,
             0,
-        );
+        )
+        .0;
         let exact: HashSet<String> = values
             .into_iter()
             .filter(|value| value.exact)
@@ -558,8 +1033,26 @@ mod tests {
 
     #[test]
     fn keeps_unknown_interpolation_anchored() {
-        let values = evaluate_expression("`assets/flags/${locale}.svg`", false, 0);
+        let values =
+            evaluate_expression_full("`assets/flags/${locale}.svg`", LangMode::Default, 0).0;
         assert_eq!(values, vec![pattern("assets/flags/".into(), ".svg".into())]);
+    }
+
+    #[test]
+    fn expands_nested_quoted_dart_ternary() {
+        let values = evaluate_expression_full(
+            "'assets/images/${cond ? 'a.webp' : 'b.webp'}'",
+            LangMode::Dart,
+            0,
+        )
+        .0;
+        let exact: HashSet<String> = values
+            .into_iter()
+            .filter(|value| value.exact)
+            .map(|value| value.prefix)
+            .collect();
+        assert!(exact.contains("assets/images/a.webp"));
+        assert!(exact.contains("assets/images/b.webp"));
     }
 
     #[test]
