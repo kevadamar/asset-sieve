@@ -58,7 +58,7 @@ asset-sieve delete --manifest /tmp/asset-sieve.json --ext png,webp --min-size 10
 ```json
 {
   "schema_version": 5,
-  "tool_version": "0.3.0",
+  "tool_version": "0.4.0",
   "generated_at": "2026-01-01T00:00:00+00:00",
   "root": "/canonical/path/to/repo",
   "summary": {
