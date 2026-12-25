@@ -202,7 +202,7 @@ asset-sieve delete \
 
 Contoh pola dinamis adalah ``asset(`/icons/${name}.png`)``, `import.meta.glob(...)`, `require.context(...)`, dan `//go:embed`. Referensi berupa nama file saja, seperti `./logo.png`, `url(bg.png)`, atau `/logo.png`, menahan semua aset dengan nama itu sebagai `possibly-used`. Pola tersebut sengaja konservatif: beberapa aset boleh tertahan sebagai `possibly-used`, agar tidak salah dihapus sebagai `unused`.
 
-Static analysis tidak dapat membuktikan referensi runtime yang dibangun sepenuhnya dari database, environment variable, API, reflection, atau string terenkripsi. Scanner tekstual juga bersifat konservatif: path di komentar atau contoh source dapat menahan aset sebagai `used`. Selalu review dry-run dan jalankan ulang scan setelah perubahan build/config.
+Static analysis tidak dapat membuktikan referensi runtime yang dibangun sepenuhnya dari database, environment variable, API, reflection, atau string terenkripsi. Scanner tekstual juga bersifat konservatif: path di komentar atau contoh source dapat menahan aset sebagai `used`. Aturan `.gitignore` (termasuk nested `.gitignore`) dibaca langsung dari file ignore, bukan dari Git index — jika ada file yang ter-track oleh Git tetapi cocok dengan aturan `.gitignore`, file tersebut akan dilewati saat scan (cek dengan `git ls-files -ci --exclude-standard`). Selalu review dry-run dan jalankan ulang scan setelah perubahan build/config.
 
 ### Dynamic asset expressions
 
@@ -248,7 +248,7 @@ Pencocokan path literal bekerja pada seluruh source yang didukung, sehingga menc
 - Svelte: markup, script, dan style dalam `.svelte`.
 - HTML: URL/path literal dalam atribut dan inline style/script.
 - TypeScript/JavaScript: import, `require`, `new URL`, literal path, serta dynamic-prefix yang dikenali.
-- Android & Flutter: resource di `**/res/{drawable,mipmap}[-qualifier]/` yang dirujuk via `@drawable/x`, `@mipmap/x`, `R.drawable.x`, `R.mipmap.x`, atau nama polos dalam tanda kutip (`possibly-used`); serta pewarisan status varian resolusi Flutter (`1.5x/`, `2.0x/`, `3.0x/`, `2x/`, dll.) dari base asset di folder induknya.
+- Android & Flutter: resource di `**/res/{drawable,mipmap}[-qualifier]/` yang dirujuk via `@drawable/x`, `@mipmap/x`, `@<pkg>:drawable/x`, `resource://drawable/x`, `android.resource://<pkg>/drawable/x`, `R.drawable.x`, `R.mipmap.x` (`used`), atau nama/path bertipe dalam tanda kutip seperti `'mipmap/x'` maupun `'ic_stat'` (`possibly-used`); serta pewarisan status varian resolusi Flutter (`1.5x/`, `2.0x/`, `3.0x/`, `2x/`, dll.) dari base asset di folder induknya.
 
 Scanner juga membaca Twig, Handlebars, EJS, Pug, ERB, Razor, Astro, YAML, TOML, XML, Python, Ruby, Java, Kotlin, Gradle (`gradle`, `kts`), C#, Dart, Swift, serta konfigurasi Apple (`plist`, `storyboard`, `xib`, `pbxproj`). Tambahkan ekstensi lain dengan `--source-ext`; referensi di file yang tidak dibaca tidak terdeteksi. Jika repo memiliki folder tooling/dokumentasi non-aplikasi yang berisi pola path dinamis generik, kecualikan secara eksplisit dengan `--exclude 'claude-playbook/**'`.
 
@@ -312,12 +312,14 @@ Jika validasi gagal, file dilewati, error dirangkum, dan command keluar non-zero
 Mode `auto` hanya menggambar progress pada stderr ketika terhubung ke terminal. Stdout tetap bersih untuk table/JSON/manifest. Gunakan `--progress always` untuk memaksa progress atau `--progress never` untuk CI/script/AI agent.
 
 ```bash
-# Legacy array JSON
-asset-sieve scan . --format json --progress never > assets.json
+# Legacy array JSON (simpan di luar repo agar tidak dibaca scan berikutnya)
+asset-sieve scan . --format json --progress never > /tmp/assets.json
 
 # Objek manifest lengkap tanpa menulis file ke repo
-asset-sieve scan . --no-manifest --format manifest --progress never > manifest.json
+asset-sieve scan . --no-manifest --format manifest --progress never > /tmp/manifest.json
 ```
+
+Simpan file output redirect (`scan --format json`, `delete --format json`, atau `--markdown-report`) di luar direktori repo (misalnya `/tmp/`) agar laporan lama yang memuat daftar path aset tidak ikut dibaca sebagai referensi pada scan berikutnya.
 
 Manifest lengkap tetap ditulis (kecuali `--no-manifest`) meskipun `--status` membatasi listing stdout. Pada `--format manifest`, `summary` tetap utuh sementara `assets` disaring oleh `--status`.
 

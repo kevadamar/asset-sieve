@@ -191,26 +191,42 @@ pub fn is_navigation_context(content: &str, offset: usize) -> bool {
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
+    let mut saw_comma_at_level = false;
 
     while i > 0 {
         i -= 1;
         match bytes[i] {
-            b';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => return false,
+            b';' | b'<' | b'>' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                return false;
+            }
+            b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                saw_comma_at_level = true;
+            }
             b')' => paren_depth += 1,
             b']' => bracket_depth += 1,
             b'}' => brace_depth += 1,
             b'(' => {
                 if paren_depth > 0 {
                     paren_depth -= 1;
+                } else if saw_comma_at_level {
+                    return false;
                 } else {
                     return is_navigation_callee(&window[..i]);
                 }
             }
             b'[' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                } else {
+                    saw_comma_at_level = false;
+                }
             }
             b'{' => {
-                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                } else {
+                    saw_comma_at_level = false;
+                }
             }
             b'=' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
                 if bytes.get(i + 1) == Some(&b'>') || bytes.get(i + 1) == Some(&b'=') {
@@ -220,9 +236,7 @@ pub fn is_navigation_context(content: &str, offset: usize) -> bool {
                     i -= 1;
                     continue;
                 }
-                if is_router_link_attr(&window[..i]) {
-                    return true;
-                }
+                return is_router_link_attr(&window[..i]);
             }
             _ => {}
         }
@@ -537,8 +551,17 @@ fn concatenated_literals(line: &str, is_php: bool) -> impl Iterator<Item = usize
         })
 }
 
-fn evaluate_expression(expression: &str, mode: LangMode, depth: usize) -> Vec<Alternative> {
-    evaluate_expression_full(expression, mode, depth).0
+fn evaluate_nested_expression(
+    expression: &str,
+    mode: LangMode,
+    depth: usize,
+) -> (Vec<Alternative>, bool) {
+    let (alternatives, consumed_all, _) = evaluate_expression_full(expression, mode, depth);
+    if consumed_all {
+        (alternatives, true)
+    } else {
+        (vec![unknown()], false)
+    }
 }
 
 fn evaluate_expression_full(
@@ -549,19 +572,20 @@ fn evaluate_expression_full(
     if depth > MAX_PARSE_DEPTH {
         return (vec![unknown()], false, false);
     }
-    let (tokens, expanded_interpolation) = tokenize(expression, mode, depth);
+    let (tokens, expanded_interpolation, all_nested_consumed) = tokenize(expression, mode, depth);
     let mut parser = Parser { tokens, cursor: 0 };
     let alternatives = parser.parse_conditional(depth);
-    let consumed_all = parser.cursor == parser.tokens.len();
+    let consumed_all = all_nested_consumed && parser.cursor == parser.tokens.len();
     (alternatives, consumed_all, expanded_interpolation)
 }
 
-fn tokenize(expression: &str, mode: LangMode, depth: usize) -> (Vec<Token>, bool) {
+fn tokenize(expression: &str, mode: LangMode, depth: usize) -> (Vec<Token>, bool, bool) {
     let is_php = mode == LangMode::Php;
     let is_dart = mode == LangMode::Dart;
     let bytes = expression.as_bytes();
     let mut tokens = Vec::new();
     let mut expanded_interpolation = false;
+    let mut all_nested_consumed = true;
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         match bytes[cursor] {
@@ -585,9 +609,10 @@ fn tokenize(expression: &str, mode: LangMode, depth: usize) -> (Vec<Token>, bool
             b'\'' | b'"' => {
                 let quote = bytes[cursor];
                 if is_dart {
-                    let (alternatives, next, expanded) =
+                    let (alternatives, next, expanded, nested_consumed) =
                         read_dart_string(expression, cursor, quote, depth + 1);
                     expanded_interpolation |= expanded;
+                    all_nested_consumed &= nested_consumed;
                     tokens.push(Token::Atom(alternatives));
                     cursor = next;
                 } else {
@@ -597,9 +622,10 @@ fn tokenize(expression: &str, mode: LangMode, depth: usize) -> (Vec<Token>, bool
                 }
             }
             b'`' => {
-                let (alternatives, next, expanded) =
+                let (alternatives, next, expanded, nested_consumed) =
                     read_template(expression, cursor, mode, depth + 1);
                 expanded_interpolation |= expanded;
+                all_nested_consumed &= nested_consumed;
                 tokens.push(Token::Atom(alternatives));
                 cursor = next;
             }
@@ -645,7 +671,7 @@ fn tokenize(expression: &str, mode: LangMode, depth: usize) -> (Vec<Token>, bool
             }
         }
     }
-    (tokens, expanded_interpolation)
+    (tokens, expanded_interpolation, all_nested_consumed)
 }
 
 struct Parser {
@@ -693,8 +719,10 @@ impl Parser {
                 let value = self.parse_conditional(depth + 1);
                 if matches!(self.peek(), Some(Token::RightParen)) {
                     self.cursor += 1;
+                    value
+                } else {
+                    vec![unknown()]
                 }
-                value
             }
             Some(Token::Unknown) => {
                 while matches!(self.peek(), Some(Token::Unknown | Token::Atom(_))) {
@@ -743,30 +771,33 @@ fn read_template(
     start: usize,
     mode: LangMode,
     depth: usize,
-) -> (Vec<Alternative>, usize, bool) {
+) -> (Vec<Alternative>, usize, bool, bool) {
     let bytes = expression.as_bytes();
     let mut value = vec![exact(String::new())];
     let mut literal = String::new();
     let mut expanded = false;
+    let mut all_consumed = true;
     let mut cursor = start + 1;
     while cursor < bytes.len() {
         if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
             cursor += 1 + push_char(&mut literal, expression, cursor + 1);
         } else if bytes[cursor] == b'`' {
             value = bounded_concat(value, vec![exact(literal)]);
-            return (value, cursor + 1, expanded);
+            return (value, cursor + 1, expanded, all_consumed);
         } else if bytes[cursor] == b'$' && bytes.get(cursor + 1) == Some(&b'{') {
             expanded = true;
             value = bounded_concat(value, vec![exact(std::mem::take(&mut literal))]);
             let (inner, next) = read_braced(expression, cursor + 2);
-            value = bounded_concat(value, evaluate_expression(inner, mode, depth + 1));
+            let (nested, consumed) = evaluate_nested_expression(inner, mode, depth + 1);
+            all_consumed &= consumed;
+            value = bounded_concat(value, nested);
             cursor = next;
         } else {
             cursor += push_char(&mut literal, expression, cursor);
         }
     }
     value = bounded_concat(value, vec![exact(literal)]);
-    (value, cursor, expanded)
+    (value, cursor, expanded, all_consumed)
 }
 
 fn read_dart_string(
@@ -774,27 +805,30 @@ fn read_dart_string(
     start: usize,
     quote: u8,
     depth: usize,
-) -> (Vec<Alternative>, usize, bool) {
+) -> (Vec<Alternative>, usize, bool, bool) {
     let bytes = expression.as_bytes();
     let triple = is_triple_quote(bytes, start, quote);
     let mut value = vec![exact(String::new())];
     let mut literal = String::new();
     let mut expanded = false;
+    let mut all_consumed = true;
     let mut cursor = start + if triple { 3 } else { 1 };
     while cursor < bytes.len() {
         if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
             cursor += 1 + push_char(&mut literal, expression, cursor + 1);
         } else if triple && bytes[cursor] == quote && is_triple_quote(bytes, cursor, quote) {
             value = bounded_concat(value, vec![exact(literal)]);
-            return (value, cursor + 3, expanded);
+            return (value, cursor + 3, expanded, all_consumed);
         } else if !triple && bytes[cursor] == quote {
             value = bounded_concat(value, vec![exact(literal)]);
-            return (value, cursor + 1, expanded);
+            return (value, cursor + 1, expanded, all_consumed);
         } else if bytes[cursor] == b'$' && bytes.get(cursor + 1) == Some(&b'{') {
             expanded = true;
             value = bounded_concat(value, vec![exact(std::mem::take(&mut literal))]);
             let (inner, next) = read_dart_braced(expression, cursor + 2);
-            value = bounded_concat(value, evaluate_expression(inner, LangMode::Dart, depth + 1));
+            let (nested, consumed) = evaluate_nested_expression(inner, LangMode::Dart, depth + 1);
+            all_consumed &= consumed;
+            value = bounded_concat(value, nested);
             cursor = next;
         } else if bytes[cursor] == b'$' && bytes.get(cursor + 1).is_some_and(|&b| is_ident_start(b))
         {
@@ -810,7 +844,7 @@ fn read_dart_string(
         }
     }
     value = bounded_concat(value, vec![exact(literal)]);
-    (value, cursor, expanded)
+    (value, cursor, expanded, all_consumed)
 }
 
 fn read_dart_braced(expression: &str, start: usize) -> (&str, usize) {
@@ -982,11 +1016,12 @@ mod tests {
 
     #[test]
     fn expands_optional_ternary_suffix() {
-        let values = evaluate_expression(
+        let values = evaluate_expression_full(
             "'assets/img/welcome-card' + (isMobile ? '-mobile' : '') + '.svg'",
             LangMode::Default,
             0,
-        );
+        )
+        .0;
         let exact: HashSet<String> = values
             .into_iter()
             .filter(|value| value.exact)
@@ -998,17 +1033,19 @@ mod tests {
 
     #[test]
     fn keeps_unknown_interpolation_anchored() {
-        let values = evaluate_expression("`assets/flags/${locale}.svg`", LangMode::Default, 0);
+        let values =
+            evaluate_expression_full("`assets/flags/${locale}.svg`", LangMode::Default, 0).0;
         assert_eq!(values, vec![pattern("assets/flags/".into(), ".svg".into())]);
     }
 
     #[test]
     fn expands_nested_quoted_dart_ternary() {
-        let values = evaluate_expression(
+        let values = evaluate_expression_full(
             "'assets/images/${cond ? 'a.webp' : 'b.webp'}'",
             LangMode::Dart,
             0,
-        );
+        )
+        .0;
         let exact: HashSet<String> = values
             .into_iter()
             .filter(|value| value.exact)

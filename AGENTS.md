@@ -132,13 +132,14 @@ asset-sieve delete --manifest /tmp/asset-sieve.json --ext png,webp --min-size 10
 - **Never run `asset-sieve delete --apply --yes` without explicit human approval.**
 - **Never manually delete `possibly-used` assets** unless a human verified they are dead; `asset-sieve` intentionally holds ambiguous dynamic patterns conservatively.
 - **Never ignore a schema mismatch error** — re-run `asset-sieve scan` to generate a fresh v5 manifest.
-- **Avoid polluting target repos**: use `--no-manifest` for audits, or pass `--manifest /tmp/<name>.json` when preparing a deletion workflow.
+- **Avoid polluting target repos**: use `--no-manifest` for audits, and write any saved outputs (`--manifest`, `--markdown-report`, or redirected `scan --format json` / `delete --format json` files) outside the target repo (e.g. `/tmp/<name>.json`) so stale report files are never scanned as references later.
 
 ## Stack Tips
 
 - **Monorepos**: Nested `.gitignore` files and `.git/info/exclude` are honored automatically. However, scanning from a monorepo root can still allow generic dynamic patterns in one app (e.g. `api/` using `/assets/{id}`) to hold assets in a sibling app (e.g. `frontend/`). Scan each app directory separately (`asset-sieve scan repo/frontend ...`) for actionable cleanup lists.
 - **Flutter**: Resolution variants (`1.5x/`, `2.0x/`, `3.0x/`, `2x/`, etc.) inherit `used`/`possibly-used` from their base asset, and finite Dart ternaries inside `'...'`/`"..."` expand statically. Use `--exclude` for non-app directories (e.g. `--exclude 'claude-playbook/**'`) that contain unrelated scripts or reference images.
-- **Android**: Resources under `**/res/{drawable,mipmap}[-qualifier]/` are matched by resource name without extension or qualifier (`bg.9.png` -> `bg`). Quoted bare names like `AndroidInitializationSettings('ic_stat')` or `getIdentifier("ic_stat", ...)` hold assets as `possibly-used`.
+- **Android**: Resources under `**/res/{drawable,mipmap}[-qualifier]/` are matched by resource name without extension or qualifier (`bg.9.png` -> `bg`) via `@drawable/x`, `@mipmap/x`, `@<pkg>:drawable/x`, `resource://drawable/x`, `android.resource://<pkg>/drawable/x`, `R.drawable.x`, `R.mipmap.x` (`used`), and quoted names like `'mipmap/x'`, `AndroidInitializationSettings('ic_stat')`, or `getIdentifier("ic_stat", ...)` (`possibly-used`).
+- **Tracked files matching `.gitignore`**: Discovery evaluates `.gitignore` / nested `.gitignore` / `.git/info/exclude` directly rather than querying the Git index. If a repo has tracked files that match an ignore rule, those files are skipped during scan (verify with `git ls-files -ci --exclude-standard` when auditing).
 
 ## Contributor Build & Test Commands
 

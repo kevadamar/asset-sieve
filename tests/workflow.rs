@@ -1367,3 +1367,294 @@ fn non_tty_missing_gitignore_fails_fast_without_prompt_and_keeps_stdout_empty() 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--continue-without-gitignore"));
 }
+
+#[test]
+fn unconsumed_nested_interpolation_falls_back_to_possibly_used() {
+    let ts = scan_files(
+        &[
+            ("assets/a.png", "a"),
+            ("assets/b.png", "b"),
+            (
+                "src/app.ts",
+                "const x = `assets/${'id' === lang ? 'a' : 'b'}.png`;",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(status_of(&ts, "assets/a.png"), AssetStatus::PossiblyUsed);
+    assert_eq!(status_of(&ts, "assets/b.png"), AssetStatus::PossiblyUsed);
+
+    let dart = scan_files(
+        &[
+            ("assets/a.png", "a"),
+            ("assets/b.png", "b"),
+            (
+                "lib/app.dart",
+                "final x = 'assets/${'a'.replaceAll('a', v)}.png';",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(status_of(&dart, "assets/a.png"), AssetStatus::PossiblyUsed);
+    assert_eq!(status_of(&dart, "assets/b.png"), AssetStatus::PossiblyUsed);
+
+    let method_on_ternary = scan_files(
+        &[
+            ("assets/a.png", "a"),
+            ("assets/b.png", "b"),
+            ("assets/c.png", "c"),
+            (
+                "src/app.ts",
+                "const x = `assets/${(cond ? 'a' : 'b').toLowerCase()}.png`;",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(
+        status_of(&method_on_ternary, "assets/c.png"),
+        AssetStatus::PossiblyUsed
+    );
+}
+
+#[test]
+fn navigation_context_stops_at_tag_and_non_router_assignment_boundaries() {
+    let html_adjacent = scan_files(
+        &[
+            ("src/assets/logo.png", "a"),
+            (
+                "src/assets/page.html",
+                r#"<a routerLink="/x"><img [src]="'./' + file"></a>"#,
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(
+        status_of(&html_adjacent, "src/assets/logo.png"),
+        AssetStatus::PossiblyUsed
+    );
+
+    let no_semicolon = scan_files(
+        &[
+            ("src/assets/logo.png", "a"),
+            (
+                "src/assets/app.ts",
+                "const routerLink = '/x'\nconst img = `./${file}`",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(
+        status_of(&no_semicolon, "src/assets/logo.png"),
+        AssetStatus::PossiblyUsed
+    );
+
+    let same_tag = scan_files(
+        &[
+            ("src/assets/logo.png", "a"),
+            (
+                "src/assets/page.html",
+                r#"<a routerLink="/x" [src]="'./' + file"></a>"#,
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(
+        status_of(&same_tag, "src/assets/logo.png"),
+        AssetStatus::PossiblyUsed
+    );
+
+    let second_arg_cases = [
+        r#"router.navigate(['/x'], {state: {img: `./${file}`}});"#,
+        r#"router.navigate(['/x'], {state: {img: './' + file}});"#,
+        r#"router.navigateByUrl('/x', `./${file}`);"#,
+    ];
+    for code in second_arg_cases {
+        let manifest = scan_files(
+            &[("src/assets/logo.png", "a"), ("src/assets/app.ts", code)],
+            &[],
+        );
+        assert_eq!(
+            status_of(&manifest, "src/assets/logo.png"),
+            AssetStatus::PossiblyUsed,
+            "non-first navigation argument must still hold asset: {code}"
+        );
+    }
+
+    let first_arg_array = scan_files(
+        &[
+            ("src/assets/logo.png", "a"),
+            (
+                "src/app/order/order.component.ts",
+                r#"router.navigate(['/base', `../../${id}`], { relativeTo: this.route });"#,
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(
+        status_of(&first_arg_array, "src/assets/logo.png"),
+        AssetStatus::Unused
+    );
+}
+
+#[test]
+fn android_package_uri_and_quoted_typed_resources_are_detected() {
+    let manifest = scan_files(
+        &[
+            ("android/app/src/main/res/drawable-hdpi/pkg_icon.png", "a"),
+            (
+                "android/app/src/main/res/drawable-hdpi/pkg_icon_big.png",
+                "b",
+            ),
+            ("android/app/src/main/res/drawable-hdpi/uri_icon.png", "c"),
+            (
+                "android/app/src/main/res/drawable-hdpi/uri_icon_big.png",
+                "d",
+            ),
+            (
+                "android/app/src/main/res/drawable-hdpi/pkg_uri_icon.png",
+                "g",
+            ),
+            (
+                "android/app/src/main/res/drawable-hdpi/pkg_uri_icon_big.png",
+                "h",
+            ),
+            ("android/app/src/main/res/mipmap-hdpi/typed_icon.png", "e"),
+            ("android/app/src/main/res/drawable-hdpi/typed_icon.png", "f"),
+            (
+                "android/app/src/main/AndroidManifest.xml",
+                r#"<meta-data android:resource="@com.app:drawable/pkg_icon" />"#,
+            ),
+            (
+                "lib/notify.dart",
+                r#"
+                const a = 'resource://drawable/uri_icon';
+                const b = 'mipmap/typed_icon';
+                const c = 'android.resource://com.app/drawable/pkg_uri_icon';
+                "#,
+            ),
+        ],
+        &[],
+    );
+
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/pkg_icon.png"
+        ),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/pkg_icon_big.png"
+        ),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/uri_icon.png"
+        ),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/uri_icon_big.png"
+        ),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/pkg_uri_icon.png"
+        ),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/pkg_uri_icon_big.png"
+        ),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/mipmap-hdpi/typed_icon.png"
+        ),
+        AssetStatus::PossiblyUsed
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/typed_icon.png"
+        ),
+        AssetStatus::Unused
+    );
+}
+
+#[test]
+fn explicit_hidden_asset_dir_is_scanned_without_hidden_flag() {
+    let manifest = scan_files(
+        &[
+            (".storybook/img/logo.png", "a"),
+            (".storybook/img/.secret.png", "b"),
+            (".storybook/other.png", "c"),
+            (".hidden/unrelated.png", "d"),
+            ("src/app.ts", "const x = '.storybook/img/logo.png';"),
+        ],
+        &["--asset-dir", ".storybook/img"],
+    );
+
+    assert_eq!(manifest.assets.len(), 1);
+    assert_eq!(
+        manifest.assets[0].path,
+        std::path::Path::new(".storybook/img/logo.png")
+    );
+    assert_eq!(manifest.assets[0].status, AssetStatus::Used);
+}
+
+#[test]
+fn stale_manifest_file_does_not_poison_subsequent_no_manifest_scan() {
+    let project = tempdir().unwrap();
+    fs::create_dir_all(project.path().join("assets")).unwrap();
+    fs::write(project.path().join("assets/unused.png"), tiny_png()).unwrap();
+
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .current_dir(project.path())
+        .args([
+            "scan",
+            ".",
+            "--manifest",
+            "report.json",
+            "--progress",
+            "never",
+            "--continue-without-gitignore",
+        ])
+        .assert()
+        .success();
+
+    let out = Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .current_dir(project.path())
+        .args([
+            "scan",
+            ".",
+            "--no-manifest",
+            "--format",
+            "manifest",
+            "--progress",
+            "never",
+            "--continue-without-gitignore",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let manifest: Manifest = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        status_of(&manifest, "assets/unused.png"),
+        AssetStatus::Unused
+    );
+}

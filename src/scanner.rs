@@ -370,7 +370,11 @@ struct PatternTargets {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AndroidMatchKind {
     AtRef,
+    PackageAtRef,
+    ResourceUriRef,
+    AndroidResourceUriRef,
     RRef,
+    QuotedTyped,
     QuotedBare,
 }
 
@@ -409,10 +413,32 @@ impl AndroidResourceMatcher {
                 assets: indices.clone(),
             });
             patterns.push(AndroidPattern {
+                text: format!(":{res_type}/{res_name}"),
+                kind: AndroidMatchKind::PackageAtRef,
+                assets: indices.clone(),
+            });
+            patterns.push(AndroidPattern {
+                text: format!("resource://{res_type}/{res_name}"),
+                kind: AndroidMatchKind::ResourceUriRef,
+                assets: indices.clone(),
+            });
+            patterns.push(AndroidPattern {
+                text: format!("/{res_type}/{res_name}"),
+                kind: AndroidMatchKind::AndroidResourceUriRef,
+                assets: indices.clone(),
+            });
+            patterns.push(AndroidPattern {
                 text: format!("R.{res_type}.{res_name}"),
                 kind: AndroidMatchKind::RRef,
-                assets: indices,
+                assets: indices.clone(),
             });
+            for quote in ['\'', '"', '`'] {
+                patterns.push(AndroidPattern {
+                    text: format!("{quote}{res_type}/{res_name}{quote}"),
+                    kind: AndroidMatchKind::QuotedTyped,
+                    assets: indices.clone(),
+                });
+            }
         }
         for (res_name, indices) in by_name {
             for quote in ['\'', '"', '`'] {
@@ -590,6 +616,14 @@ fn scan_source(
     let bytes =
         fs::read(source).with_context(|| format!("cannot read source {}", source.display()))?;
     let original_content = String::from_utf8_lossy(&bytes);
+    let extension = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extension == "json" && is_asset_sieve_manifest(&original_content) {
+        return Ok(Vec::new());
+    }
     let content = original_content.replace('\\', "/");
     let source_rel = source.strip_prefix(root).unwrap_or(source);
     let source_dir = slash_path(source_rel.parent().unwrap_or(Path::new("")));
@@ -607,11 +641,6 @@ fn scan_source(
         find_android_references(&content, android, &mut refs);
     }
 
-    let extension = source
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
     let eval_output = dynamic::evaluate_candidates(&original_content, &extension);
     for evaluated in &eval_output.references {
         let advice = Some(evaluated.advice_code);
@@ -816,33 +845,159 @@ fn find_android_references(
         let pattern = &matcher.patterns[hit.pattern().as_usize()];
         let before = content[..hit.start()].chars().next_back();
         let after = content[hit.end()..].chars().next();
-        let valid = match pattern.kind {
-            AndroidMatchKind::AtRef => {
-                !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    && !after
-                        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))
+        let valid_after_resource =
+            !after.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'));
+        let (valid, match_start, matched_text) = match pattern.kind {
+            AndroidMatchKind::AtRef => (
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && valid_after_resource,
+                hit.start(),
+                pattern.text.as_str(),
+            ),
+            AndroidMatchKind::PackageAtRef => {
+                match android_package_at_start(content, hit.start()) {
+                    Some(at_start) if valid_after_resource => {
+                        (true, at_start, &content[at_start..hit.end()])
+                    }
+                    _ => (false, hit.start(), pattern.text.as_str()),
+                }
             }
-            AndroidMatchKind::RRef => {
-                !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            AndroidMatchKind::ResourceUriRef => (
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && valid_after_resource,
+                hit.start(),
+                pattern.text.as_str(),
+            ),
+            AndroidMatchKind::AndroidResourceUriRef => {
+                match android_resource_uri_start(content, hit.start()) {
+                    Some(uri_start) if valid_after_resource => {
+                        (true, uri_start, &content[uri_start..hit.end()])
+                    }
+                    _ => (false, hit.start(), pattern.text.as_str()),
+                }
             }
-            AndroidMatchKind::QuotedBare => true,
+            AndroidMatchKind::RRef => (
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    && !after.is_some_and(|c| c.is_alphanumeric() || c == '_'),
+                hit.start(),
+                pattern.text.as_str(),
+            ),
+            AndroidMatchKind::QuotedTyped | AndroidMatchKind::QuotedBare => {
+                (true, hit.start(), pattern.text.as_str())
+            }
         };
         if !valid {
             continue;
         }
         let kind = match pattern.kind {
-            AndroidMatchKind::AtRef | AndroidMatchKind::RRef => ReferenceKind::Exact,
-            AndroidMatchKind::QuotedBare => ReferenceKind::FilenameOnly,
+            AndroidMatchKind::AtRef
+            | AndroidMatchKind::PackageAtRef
+            | AndroidMatchKind::ResourceUriRef
+            | AndroidMatchKind::AndroidResourceUriRef
+            | AndroidMatchKind::RRef => ReferenceKind::Exact,
+            AndroidMatchKind::QuotedTyped | AndroidMatchKind::QuotedBare => {
+                ReferenceKind::FilenameOnly
+            }
         };
         refs.push(
             pattern.assets.iter().copied(),
-            hit.start(),
+            match_start,
             kind,
-            &pattern.text,
+            matched_text,
             None,
         );
     }
+}
+
+/// Checks that `colon_pos` is immediately preceded by `@<package>` (excluding
+/// Android framework `@android:`) and returns the byte offset of `@`.
+fn android_package_at_start(content: &str, colon_pos: usize) -> Option<usize> {
+    let prefix = &content[..colon_pos];
+    let pkg_start = prefix
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
+        .map_or(0, |index| index + 1);
+    let pkg = &prefix[pkg_start..];
+    if pkg.is_empty() || pkg == "android" || pkg_start == 0 {
+        return None;
+    }
+    let at_pos = pkg_start - 1;
+    if prefix.as_bytes()[at_pos] != b'@' {
+        return None;
+    }
+    let before_at = prefix[..at_pos].chars().next_back();
+    if before_at.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(at_pos)
+}
+
+/// Checks that `slash_pos` is immediately preceded by `android.resource://<pkg>`
+/// and returns the byte offset of `android.resource://`.
+fn android_resource_uri_start(content: &str, slash_pos: usize) -> Option<usize> {
+    const SCHEME: &str = "android.resource://";
+    let prefix = &content[..slash_pos];
+    let pkg_start = prefix
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
+        .map_or(0, |index| index + 1);
+    if pkg_start == slash_pos {
+        return None;
+    }
+    let before_pkg = &prefix[..pkg_start];
+    let head = before_pkg.strip_suffix(SCHEME)?;
+    let before_scheme = head.chars().next_back();
+    if before_scheme.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(head.len())
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestProbe {
+    schema_version: u32,
+    tool_version: String,
+    generated_at: String,
+    root: PathBuf,
+    summary: ManifestSummaryProbe,
+    assets: Vec<ManifestAssetProbe>,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestSummaryProbe {
+    assets: usize,
+    used: usize,
+    possibly_used: usize,
+    unused: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestAssetProbe {
+    path: PathBuf,
+    fingerprint: String,
+    status: AssetStatus,
+}
+
+fn is_asset_sieve_manifest(content: &str) -> bool {
+    if !(content.contains("\"schema_version\"")
+        && content.contains("\"tool_version\"")
+        && content.contains("\"possibly_used\""))
+    {
+        return false;
+    }
+    let Ok(probe) = serde_json::from_str::<ManifestProbe>(content) else {
+        return false;
+    };
+    probe.schema_version >= 1
+        && !probe.tool_version.is_empty()
+        && !probe.generated_at.is_empty()
+        && !probe.root.as_os_str().is_empty()
+        && probe.summary.used + probe.summary.possibly_used + probe.summary.unused
+            == probe.summary.assets
+        && probe.assets.iter().all(|asset| {
+            !asset.path.as_os_str().is_empty()
+                && !asset.fingerprint.is_empty()
+                && matches!(
+                    asset.status,
+                    AssetStatus::Used | AssetStatus::PossiblyUsed | AssetStatus::Unused
+                )
+        })
 }
 
 fn propagate_flutter_resolution_variants(records: &mut [AssetRecord]) {
@@ -1277,7 +1432,9 @@ fn build_walker(
     let mut builder = WalkBuilder::new(root);
     builder
         .standard_filters(false)
-        .hidden(!args.hidden)
+        // Handle hidden filtering in `filter_entry` so explicit hidden `--asset-dir`
+        // paths (such as `.storybook/img`) are traversed while other hidden entries stay skipped.
+        .hidden(false)
         .parents(false)
         .ignore(false)
         .git_global(false)
@@ -1286,6 +1443,7 @@ fn build_walker(
         .require_git(false)
         .follow_links(args.follow_links);
     let root_owned = root.to_path_buf();
+    let include_hidden = args.hidden;
     builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
@@ -1294,6 +1452,14 @@ fn build_walker(
         let relative = path.strip_prefix(&root_owned).unwrap_or(path);
         if excludes.is_match(relative) {
             return false;
+        }
+        if !include_hidden && entry.file_name().to_string_lossy().starts_with('.') {
+            let allowed_for_asset_root = asset_roots
+                .as_ref()
+                .is_some_and(|roots| roots.iter().any(|r| r.starts_with(path)));
+            if !allowed_for_asset_root {
+                return false;
+            }
         }
         if let Some(roots) = &asset_roots {
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
