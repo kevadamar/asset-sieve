@@ -572,3 +572,798 @@ fn source_ext_adds_reference_files_and_escapes_keep_columns() {
         (1, 5)
     );
 }
+
+#[test]
+fn android_resources_and_mobile_config_sources_are_detected_safely() {
+    let files = [
+        ("android/app/src/main/res/mipmap-hdpi/ic_launcher.png", "a"),
+        ("android/app/src/main/res/mipmap-xhdpi/ic_launcher.png", "b"),
+        ("android/app/src/main/res/drawable-hdpi/ic_stat.png", "c"),
+        ("android/app/src/main/res/drawable-xhdpi/ic_stat.png", "d"),
+        ("android/app/src/main/res/drawable-hdpi/ic_notify.png", "e"),
+        ("android/app/src/main/res/drawable-mdpi/bg.9.png", "f"),
+        ("android/app/src/main/res/drawable-hdpi/icon.png", "g"),
+        ("android/app/src/main/res/drawable-hdpi/icon_big.png", "h"),
+        ("android/app/src/main/res/drawable-hdpi/orphan_res.png", "i"),
+        ("android/app/src/main/res/mipmap-hdpi/same_name.png", "j"),
+        ("android/app/src/main/res/drawable-hdpi/same_name.png", "k"),
+        ("android/app/res_gradle.png", "l"),
+        ("ios/Runner/splash.png", "m"),
+        (
+            "android/app/src/main/AndroidManifest.xml",
+            r#"<application android:icon="@mipmap/ic_launcher">
+                <meta-data android:resource="@drawable/icon" />
+               </application>"#,
+        ),
+        (
+            "android/app/src/main/MainActivity.kt",
+            r#"val a = R.drawable.bg
+               val b = com.example.R.mipmap.same_name
+               val c = resources.getIdentifier("ic_notify", "drawable", packageName)"#,
+        ),
+        (
+            "lib/main.dart",
+            "const init = AndroidInitializationSettings('ic_stat');",
+        ),
+        (
+            "android/app/build.gradle.kts",
+            r#"val logo = "android/app/res_gradle.png""#,
+        ),
+        (
+            "ios/Runner/Info.plist",
+            "<string>ios/Runner/splash.png</string>",
+        ),
+    ];
+
+    let manifest = scan_files(&files, &[]);
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/mipmap-hdpi/ic_launcher.png"
+        ),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/mipmap-xhdpi/ic_launcher.png"
+        ),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(&manifest, "android/app/src/main/res/drawable-mdpi/bg.9.png"),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(&manifest, "android/app/src/main/res/drawable-hdpi/icon.png"),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/icon_big.png"
+        ),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/mipmap-hdpi/same_name.png"
+        ),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/same_name.png"
+        ),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/ic_stat.png"
+        ),
+        AssetStatus::PossiblyUsed
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-xhdpi/ic_stat.png"
+        ),
+        AssetStatus::PossiblyUsed
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/ic_notify.png"
+        ),
+        AssetStatus::PossiblyUsed
+    );
+    assert_eq!(
+        status_of(
+            &manifest,
+            "android/app/src/main/res/drawable-hdpi/orphan_res.png"
+        ),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(&manifest, "android/app/res_gradle.png"),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(&manifest, "ios/Runner/splash.png"),
+        AssetStatus::Used
+    );
+}
+
+#[test]
+fn flutter_resolution_variants_inherit_base_asset_status() {
+    let files = [
+        ("assets/icons/used_icon.png", "a"),
+        ("assets/icons/2.0x/used_icon.png", "b"),
+        ("assets/icons/3.0x/used_icon.png", "c"),
+        ("assets/icons/dyn_icon.png", "d"),
+        ("assets/icons/1.5x/dyn_icon.png", "e"),
+        ("assets/icons/unused_icon.png", "f"),
+        ("assets/icons/2.0x/unused_icon.png", "g"),
+        ("assets/icons/unused_base.png", "h"),
+        ("assets/icons/2x/unused_base.png", "i"),
+        (
+            "lib/app.dart",
+            r#"
+            final a = 'assets/icons/used_icon.png';
+            final b = 'dyn_icon.png';
+            final c = 'assets/icons/2x/unused_base.png';
+            "#,
+        ),
+    ];
+
+    let manifest = scan_files(&files, &[]);
+    assert_eq!(
+        status_of(&manifest, "assets/icons/used_icon.png"),
+        AssetStatus::Used
+    );
+    for variant in [
+        "assets/icons/2.0x/used_icon.png",
+        "assets/icons/3.0x/used_icon.png",
+    ] {
+        let record = manifest
+            .assets
+            .iter()
+            .find(|a| a.path == std::path::Path::new(variant))
+            .unwrap();
+        assert_eq!(record.status, AssetStatus::Used, "{variant}");
+        assert!(
+            !record.references.is_empty(),
+            "derived reference must explain why {variant} is held"
+        );
+        assert!(
+            record
+                .references
+                .iter()
+                .any(|r| r.matched_text.contains("assets/icons/used_icon.png")),
+            "derived reference should mention base path for {variant}"
+        );
+    }
+
+    assert_eq!(
+        status_of(&manifest, "assets/icons/dyn_icon.png"),
+        AssetStatus::PossiblyUsed
+    );
+    let dyn_variant = manifest
+        .assets
+        .iter()
+        .find(|a| a.path == std::path::Path::new("assets/icons/1.5x/dyn_icon.png"))
+        .unwrap();
+    assert_eq!(dyn_variant.status, AssetStatus::PossiblyUsed);
+    assert!(!dyn_variant.references.is_empty());
+
+    assert_eq!(
+        status_of(&manifest, "assets/icons/unused_icon.png"),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(&manifest, "assets/icons/2.0x/unused_icon.png"),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(&manifest, "assets/icons/unused_base.png"),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(&manifest, "assets/icons/2x/unused_base.png"),
+        AssetStatus::Used
+    );
+}
+
+#[test]
+fn rescanning_with_custom_manifest_and_relative_report_does_not_poison_results() {
+    let outer = tempdir().unwrap();
+    let project = outer.path().join("app");
+    fs::create_dir_all(project.join("assets")).unwrap();
+    fs::write(project.join("assets/unused.png"), tiny_png()).unwrap();
+
+    // Run from outer dir with relative --manifest and --markdown-report pointing into `app/`
+    for _ in 0..2 {
+        Command::cargo_bin("asset-sieve")
+            .unwrap()
+            .current_dir(outer.path())
+            .args([
+                "scan",
+                "app",
+                "--manifest",
+                "app/custom-report.json",
+                "--markdown-report",
+                "app/custom-review.md",
+                "--progress",
+                "never",
+                "--continue-without-gitignore",
+            ])
+            .assert()
+            .success();
+    }
+
+    let manifest: Manifest =
+        serde_json::from_slice(&fs::read(project.join("custom-report.json")).unwrap()).unwrap();
+    assert_eq!(
+        status_of(&manifest, "assets/unused.png"),
+        AssetStatus::Unused
+    );
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(project.join("custom-report.json")).unwrap();
+        fs::remove_file(project.join("custom-review.md")).unwrap();
+        let symlink_app = outer.path().join("app-link");
+        std::os::unix::fs::symlink(&project, &symlink_app).unwrap();
+        for _ in 0..2 {
+            Command::cargo_bin("asset-sieve")
+                .unwrap()
+                .current_dir(outer.path())
+                .args([
+                    "scan",
+                    "app",
+                    "--manifest",
+                    "app-link/symlink-report.json",
+                    "--progress",
+                    "never",
+                    "--continue-without-gitignore",
+                ])
+                .assert()
+                .success();
+        }
+        let symlink_manifest: Manifest =
+            serde_json::from_slice(&fs::read(project.join("symlink-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            status_of(&symlink_manifest, "assets/unused.png"),
+            AssetStatus::Unused
+        );
+    }
+}
+
+#[test]
+fn delete_rejects_v4_manifest_and_requests_rescan() {
+    let project = tempdir().unwrap();
+    fs::create_dir_all(project.path().join("assets")).unwrap();
+    fs::write(project.path().join("assets/unused.png"), tiny_png()).unwrap();
+    let manifest_path = project.path().join("report.json");
+
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args(["scan", project.path().to_str().unwrap(), "--manifest"])
+        .arg(&manifest_path)
+        .args(["--progress", "never", "--continue-without-gitignore"])
+        .assert()
+        .success();
+
+    let mut manifest: Manifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.schema_version, 5);
+    manifest.schema_version = 4;
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args(["delete", "--manifest"])
+        .arg(&manifest_path)
+        .args(["--progress", "never"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unsupported manifest schema 4"))
+        .stderr(predicates::str::contains("scan"));
+}
+
+#[test]
+fn nested_gitignore_git_exclude_and_monorepo_defaults_preserve_src_target() {
+    let outer = tempdir().unwrap();
+    // Parent .gitignore above scan root must be ignored for machine independence.
+    fs::write(outer.path().join(".gitignore"), "parent_ignored.png\n").unwrap();
+
+    let project = outer.path().join("monorepo");
+    let files = [
+        (".gitignore", ".vscode/\n"),
+        (".git/info/exclude", "local_ignored/\n"),
+        (".ignore", "must_not_be_ignored.png\n"),
+        ("frontend/.gitignore", "dist/\n"),
+        ("api/.gitignore", "vendor/\n"),
+        ("frontend/src/assets/unused.png", "a"),
+        ("frontend/src/assets/from_target_dir.png", "b"),
+        ("frontend/src/assets/parent_ignored.png", "c"),
+        ("frontend/src/assets/must_not_be_ignored.png", "d"),
+        ("frontend/node_modules/pkg/dep.png", "e"),
+        (
+            "frontend/node_modules/pkg/ref.js",
+            "const x = 'frontend/src/assets/unused.png';",
+        ),
+        ("frontend/dist/built.png", "f"),
+        (
+            "frontend/dist/styles.css",
+            "a{background:url(frontend/src/assets/unused.png)}",
+        ),
+        ("api/vendor/lib/v.png", "g"),
+        (
+            "api/vendor/lib/ref.php",
+            "$x = 'frontend/src/assets/unused.png';",
+        ),
+        ("local_ignored/secret.png", "h"),
+        (
+            "local_ignored/ref.ts",
+            "const x = 'frontend/src/assets/unused.png';",
+        ),
+        ("sub/graphify-out/graph.png", "i"),
+        ("target/build_artifact.png", "j"),
+        ("src/target/kept.png", "k"),
+        (
+            "src/target/view.ts",
+            "const x = 'frontend/src/assets/from_target_dir.png';",
+        ),
+    ];
+    for (rel, content) in files {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    let manifest_path = outer.path().join("manifest.json");
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args(["scan", project.to_str().unwrap(), "--manifest"])
+        .arg(&manifest_path)
+        .args(["--progress", "never"])
+        .assert()
+        .success();
+
+    let manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let paths: Vec<String> = manifest
+        .assets
+        .iter()
+        .map(|a| a.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+
+    for excluded in [
+        "frontend/node_modules/pkg/dep.png",
+        "frontend/dist/built.png",
+        "api/vendor/lib/v.png",
+        "local_ignored/secret.png",
+        "sub/graphify-out/graph.png",
+        "target/build_artifact.png",
+    ] {
+        assert!(
+            !paths.contains(&excluded.to_owned()),
+            "should exclude {excluded}"
+        );
+    }
+    assert!(paths.contains(&"src/target/kept.png".to_owned()));
+    assert!(paths.contains(&"frontend/src/assets/parent_ignored.png".to_owned()));
+    assert!(paths.contains(&"frontend/src/assets/must_not_be_ignored.png".to_owned()));
+    assert_eq!(
+        status_of(&manifest, "frontend/src/assets/unused.png"),
+        AssetStatus::Unused
+    );
+    assert_eq!(
+        status_of(&manifest, "frontend/src/assets/from_target_dir.png"),
+        AssetStatus::Used
+    );
+
+    // Also verify --asset-dir still honors root .gitignore and .git/info/exclude.
+    let scoped_manifest = outer.path().join("scoped.json");
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args([
+            "scan",
+            project.to_str().unwrap(),
+            "--asset-dir",
+            "frontend",
+            "--manifest",
+        ])
+        .arg(&scoped_manifest)
+        .args(["--progress", "never"])
+        .assert()
+        .success();
+    let scoped: Manifest = serde_json::from_slice(&fs::read(&scoped_manifest).unwrap()).unwrap();
+    assert!(scoped
+        .assets
+        .iter()
+        .all(|a| !a.path.to_string_lossy().contains("dist/")));
+}
+
+#[test]
+fn nested_gitignore_applies_without_dot_git_directory() {
+    let manifest = scan_files(
+        &[
+            (".gitignore", "root_ignored/\n"),
+            ("sub/.gitignore", "gen/\n"),
+            ("root_ignored/a.png", "a"),
+            ("sub/gen/b.png", "b"),
+            ("sub/keep.png", "c"),
+        ],
+        &[],
+    );
+    assert_eq!(manifest.assets.len(), 1);
+    assert_eq!(
+        manifest.assets[0].path,
+        std::path::Path::new("sub/keep.png")
+    );
+}
+
+#[test]
+fn dart_string_interpolation_expands_finite_ternaries_and_skips_raw_strings() {
+    let manifest = scan_files(
+        &[
+            ("assets/images/grabfood.webp", "a"),
+            ("assets/images/gofood.webp", "b"),
+            ("assets/images/shopeefood.webp", "c"),
+            ("assets/images/payment_qris.webp", "d"),
+            ("assets/images/other.webp", "e"),
+            (
+                "lib/sales.dart",
+                r#"
+final singleLine = 'assets/images/${order.mode == 5 ? 'grabfood.webp' : 'gofood.webp'}';
+final multiLine = "assets/images/${
+  order.mode == 5
+      ? "grabfood.webp"
+      : "shopeefood.webp"
+}";
+final pay = 'assets/images/payment_$paymentType.webp';
+final raw1 = r'assets/images/$notInterpolated.webp';
+final raw2 = r"assets/images/${notInterpolated}";
+"#,
+            ),
+        ],
+        &[],
+    );
+
+    for used in [
+        "assets/images/grabfood.webp",
+        "assets/images/gofood.webp",
+        "assets/images/shopeefood.webp",
+    ] {
+        let asset = manifest
+            .assets
+            .iter()
+            .find(|a| a.path == std::path::Path::new(used))
+            .unwrap();
+        assert_eq!(asset.status, AssetStatus::Used, "{used}");
+        assert!(asset
+            .references
+            .iter()
+            .any(|r| r.kind == asset_sieve::model::ReferenceKind::StaticExpansion));
+    }
+    assert_eq!(
+        status_of(&manifest, "assets/images/payment_qris.webp"),
+        AssetStatus::PossiblyUsed
+    );
+    assert_eq!(
+        status_of(&manifest, "assets/images/other.webp"),
+        AssetStatus::Unused
+    );
+
+    // Partial unknown in Dart ternary must still hold the folder conservatively.
+    let partial = scan_files(
+        &[
+            ("assets/images/grabfood.webp", "a"),
+            ("assets/images/other.webp", "b"),
+            (
+                "lib/partial.dart",
+                "final x = 'assets/images/${cond ? 'grabfood.webp' : fallback}';",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(
+        status_of(&partial, "assets/images/grabfood.webp"),
+        AssetStatus::Used
+    );
+    assert_eq!(
+        status_of(&partial, "assets/images/other.webp"),
+        AssetStatus::PossiblyUsed
+    );
+}
+
+#[test]
+fn relative_navigation_routes_do_not_hold_assets_while_urls_and_imports_do() {
+    let nav_cases = [
+        r#"this.router.navigate([`../../${this.deliveryId}`], { relativeTo: this.route });"#,
+        r#"this.router.navigate(['../../' + this.deliveryId]);"#,
+        r#"this.router.navigateByUrl(`../${id}`);"#,
+        r#"this.router.navigateByUrl('../' + id);"#,
+        r#"<a [routerLink]="['../' + id]">Go</a>"#,
+        r#"<a routerLink="../{{ id }}">Go</a>"#,
+        r#"router.push(`../../${id}`);"#,
+        r#"this.$router.replace('../' + id);"#,
+    ];
+    for code in nav_cases {
+        let manifest = scan_files(
+            &[
+                ("src/assets/logo.png", "a"),
+                ("src/app/order/order.component.ts", code),
+            ],
+            &[],
+        );
+        assert_eq!(
+            status_of(&manifest, "src/assets/logo.png"),
+            AssetStatus::Unused,
+            "navigation route should not hold asset: {code}"
+        );
+    }
+
+    let kept_cases = [
+        (
+            "src/assets/a.ts",
+            r#"const u = new URL(`./${file}`, import.meta.url);"#,
+        ),
+        (
+            "src/app/sub/a.ts",
+            r#"const u = new URL(`../../${file}`, import.meta.url);"#,
+        ),
+        (
+            "src/app/sub/a.ts",
+            r#"const m = import(`../../${dir}/${n}.png`);"#,
+        ),
+    ];
+    for (source, code) in kept_cases {
+        let manifest = scan_files(&[("src/assets/logo.png", "a"), (source, code)], &[]);
+        assert_eq!(
+            status_of(&manifest, "src/assets/logo.png"),
+            AssetStatus::PossiblyUsed,
+            "must still hold asset: {source}: {code}"
+        );
+    }
+}
+
+#[test]
+fn scan_no_manifest_skips_file_and_conflicts_with_manifest_flag() {
+    let project = tempdir().unwrap();
+    fs::create_dir_all(project.path().join("assets")).unwrap();
+    fs::write(project.path().join("assets/unused.png"), tiny_png()).unwrap();
+
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .current_dir(project.path())
+        .args([
+            "scan",
+            ".",
+            "--no-manifest",
+            "--progress",
+            "never",
+            "--continue-without-gitignore",
+        ])
+        .assert()
+        .success();
+    assert!(!project.path().join(".asset-sieve.json").exists());
+
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .current_dir(project.path())
+        .args([
+            "scan",
+            ".",
+            "--no-manifest",
+            "--manifest",
+            "custom.json",
+            "--progress",
+            "never",
+            "--continue-without-gitignore",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("cannot be used with"));
+}
+
+#[test]
+fn scan_format_manifest_outputs_valid_manifest_while_json_stays_array() {
+    let project = tempdir().unwrap();
+    fs::create_dir_all(project.path().join("assets")).unwrap();
+    fs::create_dir_all(project.path().join("src")).unwrap();
+    fs::write(project.path().join("assets/used.png"), tiny_png()).unwrap();
+    fs::write(project.path().join("assets/unused.png"), tiny_png()).unwrap();
+    fs::write(
+        project.path().join("src/app.ts"),
+        "const x = 'assets/used.png';",
+    )
+    .unwrap();
+
+    // Legacy `--format json` must remain a JSON array.
+    let json_out = Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args([
+            "scan",
+            project.path().to_str().unwrap(),
+            "--no-manifest",
+            "--format",
+            "json",
+            "--progress",
+            "never",
+            "--continue-without-gitignore",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let json_val: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert!(json_val.is_array());
+    assert_eq!(json_val.as_array().unwrap().len(), 2);
+
+    // `--format manifest` outputs a complete Manifest usable by `delete --manifest`.
+    let full_out = Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args([
+            "scan",
+            project.path().to_str().unwrap(),
+            "--no-manifest",
+            "--format",
+            "manifest",
+            "--progress",
+            "never",
+            "--continue-without-gitignore",
+        ])
+        .output()
+        .unwrap();
+    assert!(full_out.status.success());
+    let manifest: Manifest = serde_json::from_slice(&full_out.stdout).unwrap();
+    assert_eq!(manifest.schema_version, 5);
+    assert_eq!(manifest.summary.assets, 2);
+    assert_eq!(manifest.assets.len(), 2);
+
+    let piped_dir = tempdir().unwrap();
+    let piped_manifest = piped_dir.path().join("piped.json");
+    fs::write(&piped_manifest, &full_out.stdout).unwrap();
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args(["delete", "--manifest"])
+        .arg(&piped_manifest)
+        .args(["--progress", "never"])
+        .assert()
+        .success();
+
+    // `--format manifest --status unused` filters `assets` while preserving full `summary`.
+    let filtered_out = Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args([
+            "scan",
+            project.path().to_str().unwrap(),
+            "--no-manifest",
+            "--format",
+            "manifest",
+            "--status",
+            "unused",
+            "--progress",
+            "never",
+            "--continue-without-gitignore",
+        ])
+        .output()
+        .unwrap();
+    assert!(filtered_out.status.success());
+    let filtered: Manifest = serde_json::from_slice(&filtered_out.stdout).unwrap();
+    assert_eq!(filtered.summary.assets, 2);
+    assert_eq!(filtered.summary.used, 1);
+    assert_eq!(filtered.summary.unused, 1);
+    assert_eq!(filtered.assets.len(), 1);
+    assert_eq!(
+        filtered.assets[0].path,
+        std::path::Path::new("assets/unused.png")
+    );
+}
+
+#[test]
+fn delete_format_json_covers_dry_run_and_partial_failure() {
+    let project = tempdir().unwrap();
+    fs::create_dir_all(project.path().join("assets")).unwrap();
+    let a = project.path().join("assets/a.png");
+    let b = project.path().join("assets/b.png");
+    let png = tiny_png();
+    fs::write(&a, &png).unwrap();
+    fs::write(&b, &png).unwrap();
+    let manifest_path = project.path().join("manifest.json");
+
+    Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args(["scan", project.path().to_str().unwrap(), "--manifest"])
+        .arg(&manifest_path)
+        .args(["--progress", "never", "--continue-without-gitignore"])
+        .assert()
+        .success();
+
+    // Dry-run JSON
+    let dry = Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args(["delete", "--manifest"])
+        .arg(&manifest_path)
+        .args(["--format", "json", "--progress", "never"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["schema_version"], 5);
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["selected"].as_array().unwrap().len(), 2);
+    assert_eq!(dry_json["selected_bytes"], (png.len() * 2) as u64);
+    assert_eq!(dry_json["deleted"].as_array().unwrap().len(), 0);
+    assert_eq!(dry_json["freed_bytes"], 0);
+    assert_eq!(dry_json["failures"].as_array().unwrap().len(), 0);
+    assert!(a.exists() && b.exists());
+
+    // Tamper with `b.png` so apply partially fails while still emitting valid JSON.
+    fs::write(&b, b"tampered content").unwrap();
+    let partial = Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args(["delete", "--manifest"])
+        .arg(&manifest_path)
+        .args([
+            "--apply",
+            "--yes",
+            "--format",
+            "json",
+            "--progress",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    assert!(!partial.status.success());
+    let partial_json: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(partial_json["schema_version"], 5);
+    assert_eq!(partial_json["dry_run"], false);
+    assert_eq!(partial_json["selected"].as_array().unwrap().len(), 2);
+    assert_eq!(partial_json["selected_bytes"], (png.len() * 2) as u64);
+    assert_eq!(partial_json["deleted"].as_array().unwrap().len(), 1);
+    assert_eq!(partial_json["deleted"][0], "assets/a.png");
+    assert_eq!(partial_json["freed_bytes"], png.len() as u64);
+    assert_eq!(partial_json["failures"].as_array().unwrap().len(), 1);
+    assert_eq!(partial_json["failures"][0]["path"], "assets/b.png");
+    assert!(!partial_json["failures"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    assert!(!a.exists());
+    assert!(b.exists());
+}
+
+#[test]
+fn non_tty_missing_gitignore_fails_fast_without_prompt_and_keeps_stdout_empty() {
+    let project = tempdir().unwrap();
+    fs::create_dir_all(project.path().join("assets")).unwrap();
+    fs::write(project.path().join("assets/a.png"), tiny_png()).unwrap();
+
+    let out = Command::cargo_bin("asset-sieve")
+        .unwrap()
+        .args([
+            "scan",
+            project.path().to_str().unwrap(),
+            "--no-manifest",
+            "--format",
+            "manifest",
+            "--progress",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--continue-without-gitignore"));
+}

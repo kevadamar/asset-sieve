@@ -2,19 +2,21 @@
 
 `asset-sieve` adalah CLI Rust untuk menginventarisasi aset gambar, menunjukkan apakah aset dipakai, mencatat seluruh lokasi referensinya, dan menghapus aset yang terbukti tidak dipakai dengan filter ukuran serta ekstensi.
 
-Scanner mendukung source Go, PHP, Angular, React, Svelte, HTML, TypeScript, dan JavaScript. CSS/SCSS/Sass/Less, JSON, Markdown, JSX/TSX, serta format source terkait juga ikut diperiksa karena sering menjadi lokasi referensi aset.
+Scanner mendukung source Go, PHP, Angular, React, Svelte, Flutter/Dart, Android/iOS config, HTML, TypeScript, dan JavaScript. CSS/SCSS/Sass/Less, JSON, Markdown, JSX/TSX, serta format source terkait juga ikut diperiksa karena sering menjadi lokasi referensi aset.
 
 ## Fitur
 
 - Menemukan format gambar umum dari ekstensi dan MIME/magic bytes.
-- Mengikuti `.gitignore` root saat menelusuri aset dan source.
+- Menghormati `.gitignore` root, nested `.gitignore` (monorepo), dan `.git/info/exclude` tanpa terpengaruh global gitignore/mesin lokal.
 - Mendukung ekstensi gambar arbitrary melalui `--asset-ext`.
+- Mengenali resource Android (`@drawable/`, `@mipmap/`, `R.drawable.`, `R.mipmap.`, dan nama polos dalam tanda kutip) serta varian resolusi Flutter (`1.5x/`, `2.0x/`, `3.0x/`, dst.).
 - Melaporkan status, ukuran file, ekstensi, MIME, dan setiap lokasi `file:line:column`.
 - Summary menampilkan jumlah file dan total ukuran untuk `used`, `possibly-used`, serta `unused`.
 - Memisahkan `used`, `possibly-used`, dan `unused` untuk mengamankan referensi dinamis.
-- Mengevaluasi bounded string concatenation, ternary, dan template interpolation untuk menemukan varian path dinamis.
+- Mengevaluasi bounded string concatenation, ternary, dan template interpolation (termasuk string Dart dengan kutip bersarang & multi-baris) untuk menemukan varian path dinamis.
 - Scan paralel berbasis Rayon dan pencocokan multi-pattern Aho-Corasick.
 - Progress bar menampilkan running/total, elapsed time, dan ETA.
+- Mendukung mode read-only `--no-manifest`, output `--format manifest`, dan `delete --format json` untuk otomasi serta AI agent (lihat [AGENTS.md](AGENTS.md)).
 - Delete default dry-run dan hanya pernah memilih aset berstatus `unused`.
 - Sebelum menghapus, path, ukuran, jenis file, dan hash BLAKE3 divalidasi ulang.
 
@@ -152,17 +154,22 @@ Format proprietary atau ekstensi yang belum dikenal tetap dapat dipakai:
 asset-sieve scan . --asset-ext customimg,picture
 ```
 
-Aturan `.gitignore` root diterapkan otomatis. Bila tidak ada `.gitignore`, CLI interaktif meminta pilihan: lanjut tanpa aturan Git atau masukkan path/glob exclude dengan pemisah koma atau pipe. Untuk CI/script gunakan salah satu opsi eksplisit berikut:
+Aturan `.gitignore` (root maupun nested di sub-direktori monorepo) serta `.git/info/exclude` diterapkan otomatis tanpa bergantung pada global gitignore atau `.ignore` mesin lokal. Bila tidak ada `.gitignore` di root, CLI interaktif meminta pilihan: lanjut tanpa aturan Git atau masukkan path/glob exclude dengan pemisah koma atau pipe. Untuk CI/script/AI agent gunakan salah satu opsi eksplisit berikut:
 
 ```bash
 # Lanjut tanpa .gitignore
 asset-sieve scan . --continue-without-gitignore
 
+# Audit read-only tanpa menulis manifest ke repo
+asset-sieve scan . --no-manifest --format manifest --progress never
+
 # Exclude langsung; quote diperlukan untuk pipe pada shell
-asset-sieve scan . --exclude 'node_modules,dist|coverage/**'
+asset-sieve scan . --exclude 'claude-playbook/**,dist|coverage/**'
 ```
 
-Review rencana penghapusan aset unused PNG/WebP berukuran 100 KB–5 MiB:
+Pada monorepo dengan beberapa aplikasi (misalnya `api/` dan `frontend/`), nested `.gitignore` otomatis dihormati dari root; namun pola dinamis generik di satu aplikasi (seperti `/assets/{id}` di `api/`) tetap dapat menahan aset aplikasi lain. Untuk daftar cleanup yang tajam, scan masing-masing sub-aplikasi secara terpisah (`asset-sieve scan repo/frontend ...`).
+
+Review rencana penghapusan aset unused PNG/WebP berukuran 100 KB–5 MiB (table atau JSON):
 
 ```bash
 asset-sieve delete \
@@ -170,6 +177,9 @@ asset-sieve delete \
   --ext png,webp \
   --min-size 100KB \
   --max-size 5MiB
+
+# Versi JSON untuk otomasi/AI agent
+asset-sieve delete --manifest .asset-sieve.json --format json --progress never
 ```
 
 Setelah hasil dry-run diperiksa, lakukan penghapusan permanen:
@@ -186,9 +196,9 @@ asset-sieve delete \
 
 | Status | Makna | Dapat dihapus? |
 |---|---|---:|
-| `used` | Path aset ditemukan secara exact pada source | Tidak |
-| `possibly-used` | Path dinamis/glob dapat mencakup aset, atau hanya nama filenya yang ditemukan | Tidak |
-| `unused` | Tidak ada referensi exact, pola dinamis, maupun nama file yang terdeteksi | Ya, setelah validasi ulang |
+| `used` | Path exact, finite `static_expansion`, resource Android bertipe (`@drawable/`, `@mipmap/`, `R.drawable.`, `R.mipmap.`), atau varian resolusi Flutter yang mewarisi `used` | Tidak |
+| `possibly-used` | Pola dinamis/glob, nama file polos, nama resource Android polos dalam tanda kutip, atau varian resolusi Flutter yang mewarisi `possibly-used` | Tidak |
+| `unused` | Tidak ada referensi statis, dinamis, resource Android, maupun varian Flutter yang terdeteksi | Ya, setelah validasi ulang |
 
 Contoh pola dinamis adalah ``asset(`/icons/${name}.png`)``, `import.meta.glob(...)`, `require.context(...)`, dan `//go:embed`. Referensi berupa nama file saja, seperti `./logo.png`, `url(bg.png)`, atau `/logo.png`, menahan semua aset dengan nama itu sebagai `possibly-used`. Pola tersebut sengaja konservatif: beberapa aset boleh tertahan sebagai `possibly-used`, agar tidak salah dihapus sebagai `unused`.
 
@@ -196,7 +206,7 @@ Static analysis tidak dapat membuktikan referensi runtime yang dibangun sepenuhn
 
 ### Dynamic asset expressions
 
-Scanner melakukan bounded symbolic expansion untuk concatenation, ternary finite, dan template literal pada Angular/React/Svelte/TypeScript/JavaScript serta dot-concatenation PHP. Contoh Angular berikut menghasilkan dua referensi static expansion, sehingga kedua SVG berstatus `used`:
+Scanner melakukan bounded symbolic expansion untuk concatenation, ternary finite, dan template interpolation pada Angular/React/Svelte/TypeScript/JavaScript, dot-concatenation PHP, serta string Dart (`'...'` dan `"..."`, termasuk kutip bersarang dan ekspresi multi-baris; raw string `r'...'` tidak diinterpolasi). Contoh Angular berikut menghasilkan dua referensi static expansion, sehingga kedua SVG berstatus `used`:
 
 ```html
 <img
@@ -212,7 +222,7 @@ assets/img/welcome-card.svg
 assets/img/welcome-card-mobile.svg
 ```
 
-Ekspresi dengan variabel bebas seperti `` `assets/flags/${locale}.svg` `` tidak dapat diekspansi penuh. Scanner memakai prefix/suffix literalnya dan memberi status `possibly-used` hanya pada SVG di direktori terkait. Hal yang sama berlaku untuk `{{ name }}`, `$name`, `<?= $name ?>`, dan `%s` di dalam path. Tanpa suffix, seluruh isi direktori ditahan. Evaluator dibatasi maksimal 64 alternatif, expression 4 KiB, dan depth 8 agar waktu serta memory tetap terkendali. Finite concat/ternary yang dibungkus helper menggunakan fallback literal-subsequence dengan batas alternatif yang sama.
+Ekspresi dengan variabel bebas seperti `` `assets/flags/${locale}.svg` `` tidak dapat diekspansi penuh. Scanner memakai prefix/suffix literalnya dan memberi status `possibly-used` hanya pada SVG di direktori terkait. Hal yang sama berlaku untuk `{{ name }}`, `$name`, `<?= $name ?>`, dan `%s` di dalam path. Tanpa suffix, seluruh isi direktori ditahan. Khusus route navigasi relatif murni (`./`, `../` tanpa suffix di dalam `navigate`, `navigateByUrl`, `routerLink`, `router.push`, `router.replace`), pola diabaikan agar navigasi router tidak menahan seluruh direktori `src/`, sementara `new URL(...)` dan `import(...)` tetap dipertahankan. Evaluator dibatasi maksimal 64 alternatif, expression 4 KiB, dan depth 8 agar waktu serta memory tetap terkendali. Finite concat/ternary yang dibungkus helper menggunakan fallback literal-subsequence dengan batas alternatif yang sama.
 
 Laporan Markdown dan listing terminal menyertakan advice code untuk pola dinamis. Best practice utama adalah menyimpan complete path dalam readonly asset map:
 
@@ -238,8 +248,9 @@ Pencocokan path literal bekerja pada seluruh source yang didukung, sehingga menc
 - Svelte: markup, script, dan style dalam `.svelte`.
 - HTML: URL/path literal dalam atribut dan inline style/script.
 - TypeScript/JavaScript: import, `require`, `new URL`, literal path, serta dynamic-prefix yang dikenali.
+- Android & Flutter: resource di `**/res/{drawable,mipmap}[-qualifier]/` yang dirujuk via `@drawable/x`, `@mipmap/x`, `R.drawable.x`, `R.mipmap.x`, atau nama polos dalam tanda kutip (`possibly-used`); serta pewarisan status varian resolusi Flutter (`1.5x/`, `2.0x/`, `3.0x/`, `2x/`, dll.) dari base asset di folder induknya.
 
-Scanner juga membaca Twig, Handlebars, EJS, Pug, ERB, Razor, Astro, YAML, TOML, XML, Python, Ruby, Java, Kotlin, C#, Dart, dan Swift. Tambahkan ekstensi lain dengan `--source-ext`; referensi di file yang tidak dibaca tidak terdeteksi.
+Scanner juga membaca Twig, Handlebars, EJS, Pug, ERB, Razor, Astro, YAML, TOML, XML, Python, Ruby, Java, Kotlin, Gradle (`gradle`, `kts`), C#, Dart, Swift, serta konfigurasi Apple (`plist`, `storyboard`, `xib`, `pbxproj`). Tambahkan ekstensi lain dengan `--source-ext`; referensi di file yang tidak dibaca tidak terdeteksi. Jika repo memiliki folder tooling/dokumentasi non-aplikasi yang berisi pola path dinamis generik, kecualikan secara eksplisit dengan `--exclude 'claude-playbook/**'`.
 
 Percent-encoding dikenali (`my%20logo.png`). Query string dan fragment tidak mengganggu pencocokan path (`icon.png?v=2`, `sprite.svg#logo`). Separator Windows dinormalisasi menjadi `/` saat source dianalisis.
 
@@ -247,21 +258,22 @@ Percent-encoding dikenali (`my%20logo.png`). Query string dan fragment tidak men
 
 ```text
 asset-sieve scan [ROOT]
-  --asset-dir PATH       Batasi lokasi inventory aset; repeatable
-  --asset-ext EXT        Tambah ekstensi arbitrary; CSV/repeatable
-  --source-ext EXT       Tambah ekstensi file yang dicari referensinya; CSV/repeatable
-  --exclude GLOB         Abaikan path relatif; repeatable, pemisah comma/pipe
+  --asset-dir PATH              Batasi lokasi inventory aset; repeatable
+  --asset-ext EXT               Tambah ekstensi arbitrary; CSV/repeatable
+  --source-ext EXT              Tambah ekstensi file yang dicari referensinya; CSV/repeatable
+  --exclude GLOB                Abaikan path relatif; repeatable, pemisah comma/pipe
   --continue-without-gitignore  Lanjut tanpa .gitignore (untuk CI/script)
-  --hidden               Sertakan hidden files/directories
-  --follow-links         Ikuti symlink (default off)
-  --manifest FILE        Output manifest; default .asset-sieve.json
-  --markdown-report FILE Tulis laporan Markdown yang mudah direview
-  --format table|json    Format listing stdout
-  --status STATUS        all|used|possibly-used|unused
-  --progress MODE        auto|always|never
+  --hidden                      Sertakan hidden files/directories
+  --follow-links                Ikuti symlink (default off)
+  --manifest FILE               Output manifest; default .asset-sieve.json (konflik dengan --no-manifest)
+  --no-manifest                 Jangan tulis file manifest (audit read-only)
+  --markdown-report FILE        Tulis laporan Markdown yang mudah direview
+  --format table|json|manifest  Format listing stdout (`json` = array; `manifest` = objek manifest penuh)
+  --status STATUS               all|used|possibly-used|unused
+  --progress MODE               auto|always|never
 ```
 
-Default exclude: `.git`, `target`, `node_modules`, manifest output, dan `graphify-out`.
+Default exclude: `**/.git/**`, `**/node_modules/**`, `**/graphify-out/**`, `target/**` (hanya root agar folder source seperti `src/target/` tetap ter-scan), `.asset-sieve.json`, serta path `--manifest` dan `--markdown-report` yang sedang ditulis.
 
 ## Opsi delete dan aturan filter
 
@@ -273,16 +285,17 @@ asset-sieve delete
   --ext EXT              CSV/repeatable, case-insensitive
   --apply                Aktifkan penghapusan permanen
   --yes                  Konfirmasi wajib bersama --apply
+  --format table|json    Format output stdout (default table)
   --progress MODE        auto|always|never
 ```
 
-Nilai ukuran menerima bytes, `KB`, `MB`, `GB`, `KiB`, `MiB`, atau `GiB`. Beberapa ekstensi bersifat OR; filter ekstensi, minimum size, maksimum size, dan status unused digabung dengan AND.
+Nilai ukuran menerima bytes, `KB`, `MB`, `GB`, `KiB`, `MiB`, atau `GiB`. Beberapa ekstensi bersifat OR; filter ekstensi, minimum size, maksimum size, dan status unused digabung dengan AND. Pada `--format json`, dry-run maupun apply mencetak satu objek JSON lengkap (`schema_version`, `dry_run`, `root`, `selected`, `selected_bytes`, `deleted`, `freed_bytes`, `failures`), termasuk saat sebagian penghapusan gagal (dengan exit code non-zero).
 
 ## Manifest dan safety
 
 Manifest JSON adalah snapshot audit dan kontrak antara `scan` dengan `delete`. Setiap record berisi root canonical, relative path, ukuran, waktu modifikasi, MIME, status, references, dan fingerprint BLAKE3.
 
-Per-status size summary menggunakan manifest schema v4. Manifest v3 ke bawah ditolak karena dapat menandai aset yang masih dipakai sebagai `unused`; manifest tersebut harus dibuat ulang dengan `asset-sieve scan` sebelum menjalankan delete.
+Format manifest saat ini adalah schema **v5**. Manifest v4 ke bawah ditolak oleh `delete` karena dapat menandai aset aktif (seperti resource Android atau varian resolusi Flutter) sebagai `unused`; jalankan ulang `asset-sieve scan` sebelum menghapus.
 
 Saat `delete --apply --yes`, setiap file dicek ulang:
 
@@ -296,13 +309,19 @@ Jika validasi gagal, file dilewati, error dirangkum, dan command keluar non-zero
 
 ## Progress dan output automation
 
-Mode `auto` hanya menggambar progress pada stderr ketika terhubung ke terminal. Stdout tetap bersih untuk table/JSON. Gunakan `--progress always` untuk memaksa progress atau `--progress never` untuk CI/script.
+Mode `auto` hanya menggambar progress pada stderr ketika terhubung ke terminal. Stdout tetap bersih untuk table/JSON/manifest. Gunakan `--progress always` untuk memaksa progress atau `--progress never` untuk CI/script/AI agent.
 
 ```bash
+# Legacy array JSON
 asset-sieve scan . --format json --progress never > assets.json
+
+# Objek manifest lengkap tanpa menulis file ke repo
+asset-sieve scan . --no-manifest --format manifest --progress never > manifest.json
 ```
 
-Manifest lengkap tetap ditulis meskipun `--status` membatasi listing stdout.
+Manifest lengkap tetap ditulis (kecuali `--no-manifest`) meskipun `--status` membatasi listing stdout. Pada `--format manifest`, `summary` tetap utuh sementara `assets` disaring oleh `--status`.
+
+Lihat [AGENTS.md](AGENTS.md) untuk panduan workflow khusus AI agent.
 
 ## Exit behavior
 
@@ -314,7 +333,7 @@ Manifest lengkap tetap ditulis meskipun `--status` membatasi listing stdout.
 ```bash
 cargo fmt -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+cargo test --locked
 ```
 
 Lihat [ARCHITECTURE.md](ARCHITECTURE.md) untuk flow internal, [CONTRIBUTING.md](CONTRIBUTING.md) untuk aturan kontribusi, dan [RELEASING.md](RELEASING.md) untuk proses rilis.

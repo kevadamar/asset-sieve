@@ -7,7 +7,7 @@ use std::path::PathBuf;
     version,
     about = "Screen and safely remove unused image assets",
     long_about = "A fast, static image-asset scanner for Go, PHP, Angular, React, Svelte, HTML, TypeScript, and JavaScript codebases.\n\nIt inventories images, records every detected usage location, labels dynamic references conservatively, and can safely remove only assets proven unused.",
-    after_help = "QUICK START:\n  asset-sieve scan .\n  asset-sieve scan . --status unused\n  asset-sieve delete --ext png,webp --min-size 100KB\n\nSAFE CLEANUP WORKFLOW:\n  1. Scan the codebase; a .asset-sieve.json manifest is created.\n  2. Review the dry-run deletion plan.\n  3. Delete only after explicit confirmation: --apply --yes.\n\nFEATURES:\n  • Cross-language static and bounded dynamic-reference screening\n  • Concatenation, finite ternary, and template interpolation detection\n  • File size, extension, MIME, hash, and source locations\n  • used / possibly-used / unused safety status with review advice\n  • Parallel progress bars with elapsed time and ETA\n\nMORE HELP:\n  asset-sieve scan --help\n  asset-sieve delete --help\n  asset-sieve uninstall --help\n"
+    after_help = "QUICK START:\n  asset-sieve scan .\n  asset-sieve scan . --no-manifest --format manifest --progress never\n  asset-sieve delete --ext png,webp --min-size 100KB --format json\n\nSAFE CLEANUP WORKFLOW:\n  1. Scan the codebase; a .asset-sieve.json manifest is created (or use --no-manifest).\n  2. Review the dry-run deletion plan.\n  3. Delete only after explicit confirmation: --apply --yes.\n\nFEATURES:\n  • Cross-language static and bounded dynamic-reference screening\n  • Concatenation, finite ternary, and template interpolation detection\n  • File size, extension, MIME, hash, and source locations\n  • used / possibly-used / unused safety status with review advice\n  • Parallel progress bars with elapsed time and ETA\n\nMORE HELP:\n  asset-sieve scan --help\n  asset-sieve delete --help\n  asset-sieve uninstall --help\n"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -18,12 +18,12 @@ pub struct Cli {
 pub enum Command {
     /// Scan assets, list usage information, and create a JSON manifest
     #[command(
-        after_help = "EXAMPLES:\n  asset-sieve scan .\n  asset-sieve scan ./my-app --status unused\n  asset-sieve scan . --asset-dir public --asset-dir src/assets\n  asset-sieve scan . --markdown-report asset-review.md\n  asset-sieve scan . --format json --progress never > assets.json\n\nRESULTS:\n  The table/JSON listing is written to stdout. The complete manifest is written\n  to .asset-sieve.json by default and is required by `asset-sieve delete`.\n  --markdown-report creates a reviewer-friendly report from the same scan.\n\nSTATUS:\n  used           An exact static reference was found.\n  possibly-used  A dynamic path, glob, or bare filename may reference it; never deletable.\n  unused         No reference of any kind was detected.\n"
+        after_help = "EXAMPLES:\n  asset-sieve scan .\n  asset-sieve scan ./my-app --status unused\n  asset-sieve scan . --asset-dir public --asset-dir src/assets\n  asset-sieve scan . --markdown-report asset-review.md\n  asset-sieve scan . --no-manifest --format manifest --progress never\n  asset-sieve scan . --format json --progress never > assets.json\n\nRESULTS:\n  The table/JSON/manifest listing is written to stdout. The complete manifest is\n  written to .asset-sieve.json by default (unless --no-manifest is set) and is\n  required by `asset-sieve delete`.\n  --markdown-report creates a reviewer-friendly report from the same scan.\n\nSTATUS:\n  used           An exact static reference was found.\n  possibly-used  A dynamic path, glob, or bare filename may reference it; never deletable.\n  unused         No reference of any kind was detected.\n"
     )]
     Scan(ScanArgs),
     /// Preview and permanently remove only assets marked unused
     #[command(
-        after_help = "EXAMPLES:\n  asset-sieve delete\n  asset-sieve delete --ext png,webp --min-size 100KB --max-size 5MiB\n  asset-sieve delete --apply --yes\n\nSAFETY:\n  Delete is a dry-run by default. `--apply --yes` is required for permanent\n  removal. Every selected file is rechecked for path containment, regular-file\n  type, size, and BLAKE3 hash before removal.\n"
+        after_help = "EXAMPLES:\n  asset-sieve delete\n  asset-sieve delete --format json --progress never\n  asset-sieve delete --ext png,webp --min-size 100KB --max-size 5MiB\n  asset-sieve delete --apply --yes --format json --progress never\n\nSAFETY:\n  Delete is a dry-run by default. `--apply --yes` is required for permanent\n  removal. Every selected file is rechecked for path containment, regular-file\n  type, size, and BLAKE3 hash before removal.\n"
     )]
     Delete(DeleteArgs),
     /// Preview or remove this Cargo-installed CLI from the system
@@ -71,6 +71,10 @@ pub struct ScanArgs {
     #[arg(long, default_value = ".asset-sieve.json", value_name = "FILE")]
     pub manifest: PathBuf,
 
+    /// Do not write a manifest file to disk (conflicts with --manifest)
+    #[arg(long, conflicts_with = "manifest")]
+    pub no_manifest: bool,
+
     /// Write a reviewer-friendly Markdown report from this scan
     #[arg(long, value_name = "FILE")]
     pub markdown_report: Option<PathBuf>,
@@ -114,6 +118,10 @@ pub struct DeleteArgs {
     #[arg(long, requires = "apply")]
     pub yes: bool,
 
+    /// Output format written to stdout
+    #[arg(long, value_enum, default_value_t = DeleteOutputFormat::Table)]
+    pub format: DeleteOutputFormat,
+
     /// Progress rendering behavior
     #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
     pub progress: ProgressMode,
@@ -140,6 +148,13 @@ pub struct UninstallArgs {
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum OutputFormat {
+    Table,
+    Json,
+    Manifest,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum DeleteOutputFormat {
     Table,
     Json,
 }
@@ -212,6 +227,26 @@ mod tests {
         assert!(help.contains("SAFE CLEANUP WORKFLOW"));
         assert!(help.contains("asset-sieve scan --help"));
         assert!(help.contains("possibly-used"));
+        assert!(help.contains("--no-manifest"));
+        assert!(help.contains("--format manifest"));
+    }
+
+    #[test]
+    fn subcommand_help_includes_agent_flags() {
+        let mut command = Cli::command();
+        let scan_help = command
+            .find_subcommand_mut("scan")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(scan_help.contains("--no-manifest"));
+        assert!(scan_help.contains("--format manifest"));
+        let delete_help = command
+            .find_subcommand_mut("delete")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(delete_help.contains("--format json"));
     }
 
     #[test]

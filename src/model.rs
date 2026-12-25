@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const MANIFEST_SCHEMA_VERSION: u32 = 4;
+pub const MANIFEST_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -74,6 +74,7 @@ pub enum ReferenceKind {
     StaticExpansion,
     DynamicPattern,
     FilenameOnly,
+    ResolutionVariant,
 }
 
 impl ReferenceKind {
@@ -83,6 +84,32 @@ impl ReferenceKind {
             Self::StaticExpansion => "finite static expansion",
             Self::DynamicPattern => "dynamic pattern",
             Self::FilenameOnly => "filename only",
+            Self::ResolutionVariant => "resolution variant",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteReport {
+    pub schema_version: u32,
+    pub dry_run: bool,
+    pub root: PathBuf,
+    pub selected: Vec<SelectedAsset>,
+    pub selected_bytes: u64,
+    pub deleted: Vec<PathBuf>,
+    pub freed_bytes: u64,
+    pub failures: Vec<DeleteFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectedAsset {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub extension: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteFailure {
+    pub path: PathBuf,
+    pub reason: String,
 }

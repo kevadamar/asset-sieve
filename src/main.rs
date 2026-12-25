@@ -11,7 +11,9 @@ fn main() -> Result<()> {
             if let Some(path) = &args.markdown_report {
                 output::write_markdown_report(&manifest, path)?;
             }
-            scanner::write_manifest(&manifest, &args.manifest)?;
+            if !args.no_manifest {
+                scanner::write_manifest(&manifest, &args.manifest)?;
+            }
         }
         asset_sieve::cli::Command::Delete(args) => deletion::run(&args)?,
         asset_sieve::cli::Command::Uninstall(args) => uninstall::run(&args)?,

@@ -1,6 +1,9 @@
 use crate::{
-    cli::DeleteArgs,
-    model::{AssetRecord, AssetStatus, Manifest, MANIFEST_SCHEMA_VERSION},
+    cli::{DeleteArgs, DeleteOutputFormat},
+    model::{
+        AssetRecord, AssetStatus, DeleteFailure, DeleteReport, Manifest, SelectedAsset,
+        MANIFEST_SCHEMA_VERSION,
+    },
     progress,
 };
 use anyhow::{bail, Context, Result};
@@ -31,7 +34,7 @@ pub fn run(args: &DeleteArgs) -> Result<()> {
         .iter()
         .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
         .collect();
-    let selected: Vec<&AssetRecord> = manifest
+    let mut selected: Vec<&AssetRecord> = manifest
         .assets
         .iter()
         .filter(|asset| {
@@ -42,53 +45,116 @@ pub fn run(args: &DeleteArgs) -> Result<()> {
                     || extensions.contains(&asset.extension.to_ascii_lowercase()))
         })
         .collect();
-    let total_bytes: u64 = selected.iter().map(|a| a.size_bytes).sum();
-    println!(
-        "Selected {} unused asset(s), {}",
-        selected.len(),
-        format_size(total_bytes, DECIMAL)
-    );
+    selected.sort_by(|a, b| a.path.cmp(&b.path));
+    let selected_bytes: u64 = selected.iter().map(|a| a.size_bytes).sum();
+    let selected_records: Vec<SelectedAsset> = selected
+        .iter()
+        .map(|a| SelectedAsset {
+            path: a.path.clone(),
+            size_bytes: a.size_bytes,
+            extension: a.extension.clone(),
+        })
+        .collect();
+
     if !args.apply {
-        for asset in selected {
-            println!(
-                "DRY-RUN  {:>10}  {}",
-                format_size(asset.size_bytes, DECIMAL),
-                asset.path.display()
-            );
+        match args.format {
+            DeleteOutputFormat::Json => {
+                let report = DeleteReport {
+                    schema_version: MANIFEST_SCHEMA_VERSION,
+                    dry_run: true,
+                    root: manifest.root,
+                    selected: selected_records,
+                    selected_bytes,
+                    deleted: Vec::new(),
+                    freed_bytes: 0,
+                    failures: Vec::new(),
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            DeleteOutputFormat::Table => {
+                println!(
+                    "Selected {} unused asset(s), {}",
+                    selected.len(),
+                    format_size(selected_bytes, DECIMAL)
+                );
+                for asset in selected {
+                    println!(
+                        "DRY-RUN  {:>10}  {}",
+                        format_size(asset.size_bytes, DECIMAL),
+                        asset.path.display()
+                    );
+                }
+                println!("No files deleted. Re-run with --apply --yes after reviewing this plan.");
+            }
         }
-        println!("No files deleted. Re-run with --apply --yes after reviewing this plan.");
         return Ok(());
+    }
+
+    if args.format == DeleteOutputFormat::Table {
+        println!(
+            "Selected {} unused asset(s), {}",
+            selected.len(),
+            format_size(selected_bytes, DECIMAL)
+        );
     }
     let bar = progress::bar(
         selected.len() as u64,
         "Deleting unused assets",
         args.progress,
     );
-    let mut deleted = 0usize;
+    let mut deleted = Vec::new();
     let mut freed = 0u64;
     let mut failures = Vec::new();
     for asset in selected {
         match validate_and_delete(&manifest.root, asset) {
             Ok(()) => {
-                deleted += 1;
+                deleted.push(asset.path.clone());
                 freed += asset.size_bytes;
             }
-            Err(error) => failures.push(format!("{}: {error:#}", asset.path.display())),
+            Err(error) => failures.push(DeleteFailure {
+                path: asset.path.clone(),
+                reason: format!("{error:#}"),
+            }),
         }
         bar.inc(1);
-        bar.set_message(format!("Deleting unused assets ({deleted} removed)"));
+        bar.set_message(format!(
+            "Deleting unused assets ({} removed)",
+            deleted.len()
+        ));
     }
-    bar.finish_with_message(format!("Deletion complete: {deleted} removed"));
-    println!(
-        "Deleted {deleted} asset(s), freed {}",
-        format_size(freed, DECIMAL)
-    );
-    if !failures.is_empty() {
-        eprintln!("Skipped/failed {} asset(s):", failures.len());
-        for failure in failures {
-            eprintln!("  - {failure}");
+    bar.finish_with_message(format!("Deletion complete: {} removed", deleted.len()));
+
+    match args.format {
+        DeleteOutputFormat::Json => {
+            let report = DeleteReport {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                dry_run: false,
+                root: manifest.root,
+                selected: selected_records,
+                selected_bytes,
+                deleted,
+                freed_bytes: freed,
+                failures,
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.failures.is_empty() {
+                bail!("deletion completed with errors; re-scan before retrying");
+            }
         }
-        bail!("deletion completed with errors; re-scan before retrying");
+        DeleteOutputFormat::Table => {
+            println!(
+                "Deleted {} asset(s), freed {}",
+                deleted.len(),
+                format_size(freed, DECIMAL)
+            );
+            if !failures.is_empty() {
+                eprintln!("Skipped/failed {} asset(s):", failures.len());
+                for failure in failures {
+                    eprintln!("  - {}: {}", failure.path.display(), failure.reason);
+                }
+                bail!("deletion completed with errors; re-scan before retrying");
+            }
+        }
     }
     Ok(())
 }
@@ -96,7 +162,7 @@ pub fn run(args: &DeleteArgs) -> Result<()> {
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         bail!(
-            "unsupported manifest schema {}; expected {}",
+            "unsupported manifest schema {}; expected {}; run `asset-sieve scan` again",
             manifest.schema_version,
             MANIFEST_SCHEMA_VERSION
         );

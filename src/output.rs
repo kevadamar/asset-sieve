@@ -1,12 +1,23 @@
 use crate::{
     advice::advice_by_code,
     cli::{OutputFormat, StatusFilter},
-    model::{AssetRecord, AssetStatus, Manifest},
+    model::{AssetRecord, AssetStatus, Manifest, Summary},
 };
 use anyhow::Result;
 use humansize::{format_size, DECIMAL};
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::{fmt::Write as _, fs, path::Path};
+
+#[derive(Serialize)]
+struct ManifestView<'a> {
+    schema_version: u32,
+    tool_version: &'a str,
+    generated_at: &'a str,
+    root: &'a Path,
+    summary: &'a Summary,
+    assets: Vec<&'a AssetRecord>,
+}
 
 pub fn print_scan(manifest: &Manifest, format: OutputFormat, filter: StatusFilter) -> Result<()> {
     let assets: Vec<&AssetRecord> = manifest
@@ -16,6 +27,17 @@ pub fn print_scan(manifest: &Manifest, format: OutputFormat, filter: StatusFilte
         .collect();
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&assets)?),
+        OutputFormat::Manifest => {
+            let view = ManifestView {
+                schema_version: manifest.schema_version,
+                tool_version: &manifest.tool_version,
+                generated_at: &manifest.generated_at,
+                root: &manifest.root,
+                summary: &manifest.summary,
+                assets,
+            };
+            println!("{}", serde_json::to_string_pretty(&view)?);
+        }
         OutputFormat::Table => {
             println!(
                 "{:<15} {:>10} {:<10} PATH / REFERENCES",
