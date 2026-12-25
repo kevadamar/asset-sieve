@@ -1331,10 +1331,16 @@ fn delete_format_json_covers_dry_run_and_partial_failure() {
     assert_eq!(partial_json["selected"].as_array().unwrap().len(), 2);
     assert_eq!(partial_json["selected_bytes"], (png.len() * 2) as u64);
     assert_eq!(partial_json["deleted"].as_array().unwrap().len(), 1);
-    assert_eq!(partial_json["deleted"][0], "assets/a.png");
+    assert_eq!(
+        std::path::Path::new(partial_json["deleted"][0].as_str().unwrap()),
+        std::path::Path::new("assets/a.png")
+    );
     assert_eq!(partial_json["freed_bytes"], png.len() as u64);
     assert_eq!(partial_json["failures"].as_array().unwrap().len(), 1);
-    assert_eq!(partial_json["failures"][0]["path"], "assets/b.png");
+    assert_eq!(
+        std::path::Path::new(partial_json["failures"][0]["path"].as_str().unwrap()),
+        std::path::Path::new("assets/b.png")
+    );
     assert!(!partial_json["failures"][0]["reason"]
         .as_str()
         .unwrap()
